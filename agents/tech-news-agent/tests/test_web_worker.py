@@ -53,9 +53,9 @@ class WebWorkerTests(unittest.TestCase):
         self.assertNotIn("--send", worker.build_command({**JOB, "mode": "preview"}, self.root))
 
     def test_poll_confirms_windows_time_and_persists_revision_across_restart(self):
-        old = {"time": "09:00", "nextRunTime": "2099-05-31T09:00:00+08:00"}
-        new = {"time": "00:00", "nextRunTime": "2099-06-01T00:00:00+08:00"}
-        self.api.return_value = {"desiredSchedule": {"revision": 2, "time": "00:00"}}
+        old = {"mode": "off", "enabled": False, "onceAt": None, "time": "09:00", "nextRunTime": None}
+        new = {"mode": "daily", "enabled": True, "onceAt": None, "time": "00:00", "nextRunTime": "2099-06-01T00:00:00+08:00"}
+        self.api.return_value = {"desiredSchedule": {"revision": 2, "time": "00:00", "mode": "daily", "enabled": True}}
         with patch.object(self.worker, "_windows_daily_schedule", side_effect=[old, new]) as task:
             self.worker.run_once()
             self.worker.run_once()
@@ -65,19 +65,19 @@ class WebWorkerTests(unittest.TestCase):
         restored = worker.WebWorker(self.config, self.root)
         with patch.object(restored, "_windows_daily_schedule", return_value=new) as task:
             self.assertEqual(restored._read_schedule(), {"revision": 2, **new})
-            restored._apply_schedule({"revision": 1, "time": "15:45"})
+            restored._apply_schedule({"revision": 1, "time": "15:45", "mode": "daily", "enabled": True})
             task.assert_called_once_with()
         self.assertEqual(json.loads((self.root / "schedule-daily.json").read_text(encoding="utf-8"))["time"], "00:00")
 
     def test_failed_schedule_is_reported_and_retried_without_blocking_newer_choice(self):
-        desired = {"time": "17:40", "revision": 1}
-        new = {"time": "15:25", "nextRunTime": "2099-05-31T15:25:00+08:00"}
+        desired = {"time": "17:40", "revision": 1, "mode": "daily", "enabled": True}
+        new = {"time": "15:25", "mode": "off", "enabled": False, "onceAt": None, "nextRunTime": None}
         with patch.object(self.worker, "_windows_daily_schedule", side_effect=[worker.WorkerError(), new]) as task:
             self.worker._apply_schedule(desired)
-            self.assertEqual(self.worker._read_schedule(), {"revision": 1, "time": None, "nextRunTime": None, "error": "schedule_apply_failed"})
+            self.assertEqual(self.worker._read_schedule(), {"revision": 1, "time": None, "mode": None, "enabled": None, "nextRunTime": None, "error": "schedule_apply_failed"})
             self.worker._apply_schedule(desired)
             self.assertEqual(task.call_count, 1)
-            self.worker._apply_schedule({"time": "15:25", "revision": 2})
+            self.worker._apply_schedule({"time": "15:25", "revision": 2, "mode": "off", "enabled": False})
             self.assertEqual(task.call_count, 2)
         self.assertEqual(self.worker._read_schedule(), {"revision": 2, **new})
 
@@ -90,6 +90,40 @@ class WebWorkerTests(unittest.TestCase):
         with self.assertRaises(worker.BridgeRejected):
             self.worker.run_once()
         self.assertEqual(self.api.call_count, 1)
+
+    def test_past_due_once_is_registered_and_replayed_on_reconnect_at_its_original_time(self):
+        desired = {"mode": "once", "enabled": True, "onceAt": "2000-01-01T08:00:00Z", "revision": 6, "time": "16:00"}
+        actual = {"mode":"once", "enabled":True, "onceAt":"2000-01-01T16:00:00+08:00", "time":"16:00", "nextRunTime":None}
+        with patch.object(self.worker, "_windows_daily_schedule", return_value=actual) as task:
+            self.worker._apply_schedule(desired)
+            task.assert_called_once_with("16:00", "once", desired["onceAt"])
+        restored = worker.WebWorker(self.config, self.root)
+        with patch.object(restored, "_windows_daily_schedule", return_value=actual) as task, patch.object(restored, "_post", return_value=desired) as request:
+            restored._read_schedule()
+            restored.start_missed_once()
+            restored.start_missed_once()
+            self.assertEqual(task.call_count, 2)
+            self.assertEqual(task.call_args.kwargs, {"once_at":actual["onceAt"],"start_due":True})
+            self.assertEqual(request.call_args.args[0], "schedule-permission")
+
+    def test_finish_failure_is_replayed_after_restart_without_running_a_job(self):
+        self.api.side_effect = worker.BridgeUnavailable("offline")
+        self.worker.finish_once(6, "2000-01-01T16:00:00+08:00")
+        restored = worker.WebWorker(self.config, self.root)
+        with patch.object(restored, "_post", return_value={"job":None}) as api:
+            restored.run_once()
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["schedule-finish", "poll"])
+        self.assertFalse(list((restored.folder / "finished-schedules").glob("*.json")))
+
+    def test_permission_reads_do_not_claim_jobs_and_check_revision_mode_and_instant(self):
+        slot = worker.datetime.fromisoformat("2099-06-01T00:02:00+08:00")
+        permission = {"mode":"once","enabled":True,"revision":7,"time":"00:02","onceAt":"2099-05-31T16:02:00Z"}
+        self.api.return_value = permission
+        self.assertTrue(self.worker.permitted_schedule("once", 7, slot))
+        for change in [{"mode":"daily"},{"enabled":False},{"revision":8},{"time":"00:03"},{"onceAt":"2099-06-01T16:02:00Z"}]:
+            self.api.return_value = {**permission, **change}
+            self.assertFalse(self.worker.permitted_schedule("once", 7, slot))
+        self.assertTrue(all(call.args[0] == "schedule-permission" for call in self.api.call_args_list))
 
     def test_invalid_schedule_cannot_become_a_shell_argument(self):
         with patch.object(self.worker, "_windows_daily_schedule") as task:

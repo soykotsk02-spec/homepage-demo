@@ -171,6 +171,56 @@ class DeliveryGuards(unittest.TestCase):
                 self.assertEqual(agent.run_pipeline(args, config), code)
 
 
+class ScheduledDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        import collector, gmail_delivery, web_worker
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(agent, 'ROOT', self.root))
+        self.bridge = stack.enter_context(patch.object(web_worker, 'WebWorker')).return_value
+        self.bridge.permitted_schedule.return_value = True
+        self.fetch = stack.enter_context(patch.object(collector, 'collect', side_effect=lambda folder: {
+            'runId': folder.name, 'generatedAtUtc': agent.utc_now(), 'successfulSources': 2, 'failedSources': 0, 'items': []}))
+        self.mail = stack.enter_context(patch.object(gmail_delivery, 'GmailMailer')).return_value
+        self.mail.send.side_effect = lambda body, plain, subject, identifier: {
+            'status':'sent', 'recipient':'me@example.com', 'messageId':identifier, 'acceptedAtUtc':agent.utc_now()}
+        self.config = {'mail':{'recipient':'me@example.com'}}
+
+    def run_slot(self, minute, mode='daily'):
+        slot = '2000-01-01T09:' + minute
+        args = argparse.Namespace(trigger='windows_task',send=True,demo_id='',scheduled_for=slot,schedule_mode=mode,schedule_revision=11)
+        return agent.run_pipeline(args, self.config)
+
+    def test_two_slots_refetch_and_send_twice_but_a_retried_slot_does_not(self):
+        for minute in ('05','15','15'):
+            self.assertEqual(self.run_slot(minute), 0)
+        self.assertEqual(self.fetch.call_count, 2)
+        self.assertEqual(self.mail.send.call_count, 2)
+        self.assertEqual(len({c.args[0] for c in self.fetch.call_args_list}), 2)
+        self.assertEqual(len({c.args[2] for c in self.mail.send.call_args_list}), 2)
+
+    def test_pause_before_start_or_before_gmail_suppresses_send(self):
+        self.bridge.permitted_schedule.side_effect = [False, True, False]
+        self.assertEqual(self.run_slot('10'), 0)
+        self.assertEqual(self.run_slot('11'), 0)
+        self.fetch.assert_called_once()
+        self.mail.send.assert_not_called()
+
+    def test_delayed_or_disconnected_once_keeps_its_original_slot_until_finished(self):
+        from web_worker import BridgeUnavailable
+        self.bridge.permitted_schedule.side_effect = [BridgeUnavailable(), True, BridgeUnavailable(), True, True]
+        self.assertEqual(self.run_slot('10', 'once'), 4)
+        self.assertEqual(self.run_slot('10', 'once'), 4)
+        self.bridge.finish_once.assert_not_called()
+        self.mail.send.assert_not_called()
+        self.assertEqual(self.run_slot('10', 'once'), 0)
+        self.mail.send.assert_called_once()
+        self.bridge.finish_once.assert_called_once_with(11, '2000-01-01T09:10:00+08:00')
+
+
 class LocalContextPipelineTests(unittest.TestCase):
     def test_current_local_evidence_reaches_model_and_read_status_is_saved(self):
         context = local_context('这是本次实际读取的独特正文，不是背景概括。')

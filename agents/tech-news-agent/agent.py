@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
@@ -37,7 +38,7 @@ def write_json(path: Path, value) -> None:
 
 
 @contextlib.contextmanager
-def exclusive_lock(path: Path):
+def exclusive_lock(path: Path, wait=False):
     """OS lock is released on process exit, including a crash."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as stream:
@@ -46,15 +47,19 @@ def exclusive_lock(path: Path):
             stream.write(b"0")
             stream.flush()
         stream.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise RuntimeError("已有一个 agent 在运行，本次退出以避免重复发信。") from exc
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if not wait:
+                    raise RuntimeError("已有一个 agent 在运行，本次退出以避免重复发信。") from exc
+                time.sleep(1)
         try:
             yield
         finally:
@@ -78,6 +83,10 @@ def render_report(analysis: dict, recipient: str, *, public_only=False) -> tuple
     def e(value):
         return html.escape(str(value), quote=True)
 
+    if not public_only and analysis.get("kind") == "collection_notice" and analysis.get("items") == []:
+        parts = [analysis["title"], analysis["generatedAt"], analysis["overview"], analysis["sourceNote"]]
+        body = '<html lang="zh-CN"><body style="font:16px/1.7 sans-serif;color:#234b37"><h1>' + e(parts[0]) + '</h1>'
+        return body + "".join("<p>" + e(part) + "</p>" for part in parts[1:]) + "</body></html>", "\n\n".join(parts)
     if not analysis.get("items") or len(analysis["items"]) > (20 if public_only else 15):
         raise ValueError("报告须包含 1–15 条新闻；新简报在来源充足时为 10–15 条。")
     if public_only:
@@ -145,12 +154,62 @@ def find_state(data_dir: Path, key: str):
     return data_dir / "deliveries" / (digest + ".json")
 
 
+def collection_notice(news):
+    captured = datetime.fromisoformat(news["generatedAtUtc"].replace("Z", "+00:00")).astimezone(BEIJING)
+    successes, failures = news["successfulSources"], news["failedSources"]
+    if successes:
+        title = "科技简报 · 本次没有新增新闻"
+        overview = "在本次成功检查的来源中，近 72 小时没有可以新发给你的科技新闻。"
+    else:
+        title = "科技简报 · 本次未能获取新闻"
+        overview = "本次未能从配置的新闻来源获取数据，暂时无法判断是否有更新。"
+    return {"kind": "collection_notice", "runId": news["runId"], "title": title,
+            "generatedAtUtc": news["generatedAtUtc"], "generatedAt": captured.strftime("%Y-%m-%d %H:%M（北京时间）"),
+            "overview": overview, "items": [], "localConnections": [], "learningSuggestions": [],
+            "localContext": "", "sourceNote": f"本轮检查成功 {successes} 个来源，失败 {failures} 个来源。"}
+
+
+class SchedulePermissionUnavailable(RuntimeError):
+    """Defer an unsent scheduled occurrence until the site is reachable."""
+
+
 def run_pipeline(args, config: dict) -> int:
+    scheduled_for = getattr(args, "scheduled_for", None)
+    if not scheduled_for:
+        if args.trigger == "windows_task" and args.send and not args.demo_id:
+            raise ValueError("定时发送缺少计划时刻。")
+        return _run_pipeline(args, config)
+    if args.trigger != "windows_task" or not args.send or args.demo_id or getattr(args, "public_only", False):
+        raise ValueError("只有电脑定时任务可以使用计划时刻。")
+    slot = datetime.strptime(scheduled_for, "%Y-%m-%dT%H:%M").replace(tzinfo=BEIJING)
+    mode, revision = args.schedule_mode, args.schedule_revision
+    if slot.strftime("%Y-%m-%dT%H:%M") != scheduled_for or mode not in {"daily", "once"} or type(revision) is not int or revision < 1:
+        raise ValueError("无效的定时任务。")
+    if slot > datetime.now(BEIJING):
+        raise ValueError("本次定时任务尚未到点。")
+    from web_worker import WebWorker, WorkerError
+    bridge = WebWorker(ROOT / "web-worker-config.json", ROOT)
+    def permitted():
+        try:
+            return bridge.permitted_schedule(mode, revision, slot)
+        except (WorkerError, ValueError, KeyError, TypeError) as exc:
+            raise SchedulePermissionUnavailable() from exc
+    try:
+        outcome = _run_pipeline(args, config, permitted)
+    except SchedulePermissionUnavailable:
+        return 4  # The worker retries the still-authorized one-shot on reconnect.
+    if mode == "once" and outcome != 4:
+        bridge.finish_once(revision, slot.isoformat())
+    return outcome
+
+
+def _run_pipeline(args, config, permission=None):
     from collector import collect
     from analyzer import analyze
     from gmail_delivery import GmailMailer, MailNotSent, MailOutcomeUnknown
 
     public_only = getattr(args, "public_only", False)
+    automatic = args.trigger == "windows_task" and args.send and not args.demo_id and not public_only
     item_count = getattr(args, "item_count", None)
     keywords = getattr(args, "keywords", "")
     override = getattr(args, "recipient", "")
@@ -166,11 +225,16 @@ def run_pipeline(args, config: dict) -> int:
     data_dir = ROOT / "data"
     date_bj = datetime.now(BEIJING).strftime("%Y-%m-%d")
     recipient = config["mail"]["recipient"]
+    scheduled_for = getattr(args, "scheduled_for", None)
     key = f"demo:{args.demo_id}:{recipient}" if args.demo_id else f"daily:{date_bj}:{recipient}"
+    if scheduled_for:
+        key = f"scheduled:{scheduled_for}:{recipient}"
     if public_only:
         key = "public:" + key
     state_path = find_state(data_dir, key)
-    with exclusive_lock(data_dir / "agent.lock"):
+    with exclusive_lock(data_dir / "agent.lock", wait=bool(scheduled_for)):
+        if permission is not None and not permission():
+            return 0
         delivery = read_json(state_path) if args.send and state_path.exists() else None
         if delivery:
             receipt_path = data_dir / "runs" / delivery["runId"] / "delivery-receipt.json"
@@ -203,6 +267,8 @@ def run_pipeline(args, config: dict) -> int:
                            else f"每日科技简报 | {date_bj}")
                 if public_only:
                     subject = f"公开科技简报 | {date_bj} | {args.demo_id}"
+                if scheduled_for:
+                    subject = f"每日科技简报 | {scheduled_for.replace('T', ' ')} 北京时间"
                 delivery = {"key": key, "status": "prepared", "runId": run_id,
                             "subject": subject, "recipient": recipient,
                             "messageId": make_msgid(domain="tech-news-agent.local"),
@@ -217,6 +283,8 @@ def run_pipeline(args, config: dict) -> int:
         if public_only:
             status.update(publicOnly=True, audience="public", mode="public-send" if args.send else "public-preview")
         status["attemptStartedAtUtc"] = utc_now()
+        if scheduled_for:
+            status.update(scheduledFor=scheduled_for, scheduleRevision=args.schedule_revision, scheduleMode=args.schedule_mode)
         write_json(status_path, status)
         log(run_dir, "start", f"独立 agent 已启动；运行编号 {run_id}。")
         try:
@@ -231,8 +299,15 @@ def run_pipeline(args, config: dict) -> int:
                 log(run_dir, "collect", "恢复同一运行的已保存输入，保留原始抓取时间。")
             else:
                 log(run_dir, "collect", "正在联网抓取国内外公开科技来源，优先采集近三天的新闻。")
-                news = collect(run_dir)
-            if not news.get("items"):
+                if automatic:
+                    from collector import CollectionError
+                    try:
+                        news = collect(run_dir)
+                    except CollectionError as exc:
+                        news = exc.result
+                else:
+                    news = collect(run_dir)
+            if not automatic and not news.get("items"):
                 from analyzer import InsufficientNewsError
                 raise InsufficientNewsError("本次没有可用新闻，停止分析和发送。")
             news = {**news, "items": article_ledger.filter(recipient, news["items"], run_id)}
@@ -244,7 +319,11 @@ def run_pipeline(args, config: dict) -> int:
             status["collectedAtUtc"] = news["generatedAtUtc"]
             write_json(status_path, status)
             analysis_path = run_dir / ("public-analysis.json" if public_only else "analysis.json")
-            if analysis_path.exists():
+            if automatic and not news["items"]:
+                analysis = collection_notice(news)
+                write_json(analysis_path, analysis)
+                log(run_dir, "collect", analysis["overview"])
+            elif analysis_path.exists():
                 analysis = read_json(analysis_path)
                 if public_only:
                     from public_news import validate_public_report
@@ -282,7 +361,10 @@ def run_pipeline(args, config: dict) -> int:
                     from public_news import analyze_public
                     analysis = analyze_public(news, attempt_dir, config["codexExecutable"], item_count=item_count, keywords=keywords)
                 else:
-                    analysis = analyze(news, profile, attempt_dir, config["codexExecutable"])
+                    if automatic and len(news["items"]) < 10:
+                        analysis = analyze(news, profile, attempt_dir, config["codexExecutable"], short_update=True)
+                    else:
+                        analysis = analyze(news, profile, attempt_dir, config["codexExecutable"])
                 write_json(analysis_path, analysis)
             if public_only and (len(analysis["items"]) != item_count or {item.get("region") for item in analysis["items"]} != {"domestic", "international"}):
                 from analyzer import InsufficientNewsError
@@ -300,6 +382,11 @@ def run_pipeline(args, config: dict) -> int:
             write_json(status_path, status)
             if not args.send:
                 log(run_dir, "complete", "抓取、模型分析和排版完成。本次为预览，没有发送邮件。")
+                return 0
+            if permission is not None and not permission():
+                status.update(status="canceled", canceledAtUtc=utc_now())
+                write_json(status_path, status)
+                log(run_dir, "complete", "发送前核对到计划已更改或已关闭，本次已取消。")
                 return 0
             mailer = GmailMailer(config, run_dir)
             ensure_recent_articles(selected_articles)
@@ -337,6 +424,11 @@ def run_pipeline(args, config: dict) -> int:
                 write_json(status_path, status)
             log(run_dir, "complete", "Gmail 已确认发送成功。请在配置的收件邮箱确认本次邮件，再保存录屏。")
             return 0
+        except SchedulePermissionUnavailable:
+            status.update(status="waiting_for_permission", sent=False)
+            write_json(status_path, status)
+            log(run_dir, "send", "暂时无法核对站主设置，本次尚未交给 Gmail。")
+            return 4
         except Exception as exc:
             # Do not print connector responses or credential-bearing raw exceptions.
             if status.get("localReadStatus") == "reading":
@@ -358,6 +450,9 @@ def main(argv=None):
     run.add_argument("--item-count", type=int, default=None, help="公开模式精确条数，5–20，默认12")
     run.add_argument("--keywords", default="", help="公开新闻筛选词，不作为模型指令")
     run.add_argument("--trigger", choices=["manual", "windows_task"], default="manual")
+    run.add_argument("--scheduled-for", help="Windows 登记的北京时间，YYYY-MM-DDTHH:MM")
+    run.add_argument("--schedule-mode", choices=["daily", "once"])
+    run.add_argument("--schedule-revision", type=int)
     commands.add_parser("check", help="检查模型程序、地图和邮件配置，不发信")
     args = parser.parse_args(argv)
     if args.command == "run":

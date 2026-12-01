@@ -169,8 +169,8 @@
     $("action-feedback").hidden = true;
     $("worker-last-seen").textContent = "暂无记录";
     $("updated-time").textContent = "尚未更新";
-    $("phase-label").textContent = "暂无正在运行的任务";
-    $("progress-detail").textContent = "开始任务后，这里会显示电脑返回的实际进度。";
+    $("phase-label").textContent = "暂无正在运行的网页任务";
+    $("progress-detail").textContent = "这里显示从网页启动的任务。自动发送的结果见下方最新简报。";
     $("preview-button").disabled = true;
     $("send-button").disabled = true;
   }
@@ -277,7 +277,7 @@
     const successful = successStatuses.has(status);
     const failed = ["failed", "error", "uncertain", "cancelled", "canceled"].includes(status);
     const preview = effectiveJob && effectiveJob.mode === "preview";
-    let label = "暂无正在运行的任务";
+    let label = "暂无正在运行的网页任务";
     if (effectiveJob) {
       label = successful ? (preview ? "预览完成 · 未发邮件" : "本次任务已完成")
         : failed ? (status === "uncertain" ? "结果待核实，勿重复发送" : "本次任务未完成")
@@ -297,7 +297,7 @@
     });
     $("progress-detail").textContent = effectiveJob
       ? `${effectiveJob.mode === "send" ? "运行并发送" : preview ? "生成预览（不发信）" : "电脑任务"} · ${dateLabel(effectiveJob.createdAt, "启动时间待同步")} · 进度以电脑回传为准。`
-      : "开始任务后，这里会显示电脑返回的实际进度。";
+      : "这里显示从网页启动的任务。自动发送的结果见下方最新简报。";
     const error = effectiveJob && typeof effectiveJob.error === "string" ? effectiveJob.error : "";
     $("job-error").textContent = error ? (errorLabels[error] || "本次运行需要在电脑上检查。") : (failed ? "请查看执行电脑上的运行记录。发送结果不确定时，请先核对邮箱。" : "");
     $("job-error").hidden = !failed && !error;
@@ -307,7 +307,8 @@
     const signature = JSON.stringify(report || null);
     if (state.reportSignature === signature) return;
     state.reportSignature = signature;
-    const usable = report && Array.isArray(report.items) && report.items.length > 0;
+    const collectionNotice = report?.kind === "collection_notice" && report.mailSent === true;
+    const usable = report && Array.isArray(report.items) && (report.items.length > 0 || collectionNotice);
     $("report-empty").hidden = Boolean(usable);
     $("report-content").hidden = !usable;
     $("report-time").textContent = usable ? `${dateLabel(report.generatedAtUtc || report.generatedAt, "时间待同步")} · 北京时间` : "";
@@ -342,8 +343,10 @@
       news.append(card);
     }
     $("news-list").replaceChildren(news);
+    $("news-list").hidden = report.items.length === 0;
     const locals = document.createDocumentFragment();
     const connections = Array.isArray(report.localConnections) ? report.localConnections : [];
+    $("local-panel").hidden = collectionNotice && connections.length === 0;
     for (const connection of connections) {
       if (!connection || typeof connection !== "object") continue;
       const card = node("article", "local-card");
@@ -388,30 +391,46 @@
   }
 
   const dailyTimePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  const scheduleModes = ["off", "once", "daily"];
+  function selectedMode() {
+    return scheduleModes.find(mode => $("schedule-mode-" + mode).checked);
+  }
+  function planLabel(mode, time, onceAt) {
+    if (mode === "once") return `仅发送一次 · ${dateLabel(onceAt, time)}`;
+    return mode === "daily" ? `每天自动发送 · ${time}` : "不发送";
+  }
 
   function updateScheduleControls() {
     const input = $("schedule-time");
     const schedule = state.schedule;
     const available = state.authenticated && state.healthy && !!schedule && !state.savingSchedule;
     input.disabled = !available;
-    $("schedule-save").disabled = !available || !dailyTimePattern.test(input.value) || input.value === schedule.time;
-    buttonFeedback("schedule-save", state.savingSchedule ? "正在保存…" : "保存时间", state.savingSchedule);
+    $("schedule-modes").disabled = !available;
+    $("schedule-save").disabled = !available || !dailyTimePattern.test(input.value) || !state.editingSchedule;
+    $("schedule-draft").hidden = !state.editingSchedule || state.savingSchedule;
+    buttonFeedback("schedule-save", state.savingSchedule ? "正在保存…" : "保存设置", state.savingSchedule);
   }
 
   function renderSchedule(schedule) {
     state.schedule = schedule?.timezone === "Asia/Shanghai" && dailyTimePattern.test(schedule.time)
-      && dailyTimePattern.test(schedule.appliedTime) && ["applied", "pending", "error"].includes(schedule.status) ? schedule : null;
+      && dailyTimePattern.test(schedule.appliedTime) && scheduleModes.includes(schedule.mode)
+      && scheduleModes.includes(schedule.appliedMode) && ["applied", "pending", "error"].includes(schedule.status) ? schedule : null;
     schedule = state.schedule;
-    if (!state.editingSchedule) $("schedule-time").value = schedule?.time ?? "";
-    $("schedule-label").textContent = schedule ? `现行计划 · 每日 ${schedule.appliedTime}` : "每日计划待同步";
+    if (!state.editingSchedule) {
+      $("schedule-time").value = schedule?.time ?? "";
+      $("schedule-mode-" + (schedule?.mode ?? "off")).checked = true;
+    }
+    $("schedule-label").textContent = schedule
+      ? `当前计划 · ${planLabel(schedule.appliedMode, schedule.appliedTime, schedule.appliedOnceAt)}` : "发送计划待同步";
     let message = "";
-    if (schedule?.status === "pending") {
-      message = `已保存 ${schedule.time}，等待${state.worker?.online ? "电脑更新定时任务" : "电脑上线后更新定时任务"}。`;
-    } else if (schedule?.status === "error") {
-      message = schedule.error === "schedule_read_failed" ? "电脑暂时无法核对定时任务，将自动重试。"
-        : `${schedule.time} 同步失败，电脑将自动重试。`;
+    if (schedule?.status === "pending" || schedule?.status === "error") {
+      const change = planLabel(schedule.mode, schedule.time, schedule.onceAt);
+      const waiting = state.worker?.online ? "等待电脑确认" : "等待电脑上线后确认";
+      message = schedule.status === "error" ? `「${change}」暂未同步，电脑将自动重试。` : `已保存「${change}」，${waiting}。`;
+    } else if (schedule?.status === "applied" && schedule.mode === "off") {
+      message = `已保留时间 ${schedule.time}，可随时开启。`;
     } else if (schedule?.status === "applied" && schedule.nextRunTime) {
-      message = `电脑已同步每日 ${schedule.appliedTime} 的计划。`;
+      message = schedule.mode === "once" ? "电脑已同步，将在这一次任务后停止自动发送。" : "电脑已同步每日计划。";
     }
     const feedback = $("schedule-feedback");
     if (feedback.textContent !== message) feedback.textContent = message;
@@ -611,30 +630,40 @@
     } finally { $("logout-button").disabled = false; }
   });
 
-  $("schedule-time").addEventListener("input", () => {
+  function editSchedule() {
     if (!state.editingSchedule) state.editRevision = state.schedule?.revision;
-    state.editingSchedule = $("schedule-time").value !== state.schedule?.time;
+    state.editingSchedule = $("schedule-time").value !== state.schedule?.time || selectedMode() !== state.schedule?.mode;
     $("schedule-error").hidden = true;
     updateScheduleControls();
+  }
+  $("schedule-time").addEventListener("input", editSchedule);
+  $("schedule-modes").addEventListener("change", () => {
+    const stopImmediately = selectedMode() === "off" && state.schedule?.mode !== "off";
+    if (stopImmediately && !dailyTimePattern.test($("schedule-time").value)) $("schedule-time").value = state.schedule.time;
+    editSchedule();
+    if (stopImmediately) void saveSchedule();
   });
-  $("schedule-form").addEventListener("submit", async event => {
-    event.preventDefault();
+  async function saveSchedule() {
+    if ($("schedule-save").disabled) return;
+    const schedule = state.schedule;
+    const mode = selectedMode();
     const time = $("schedule-time").value;
-    if ($("schedule-save").disabled || !dailyTimePattern.test(time)) return;
+    const ifRevision = state.editRevision ?? schedule.revision;
+    if (!scheduleModes.includes(mode) || !dailyTimePattern.test(time)) return;
     const epoch = state.epoch;
     state.savingSchedule = true;
     $("schedule-error").hidden = true;
     updateScheduleControls();
     try {
-      const { data } = await api("schedule", "POST", { time, ifRevision: state.editRevision ?? state.schedule.revision });
+      const { data } = await api("schedule", "POST", { mode, time, ifRevision });
       if (state.epoch !== epoch) return;
-      if (data?.schedule?.time !== time) throw new Error("invalid_schedule_response");
+      if (data?.schedule?.time !== time || data.schedule.mode !== mode) throw new Error("invalid_schedule_response");
       state.editingSchedule = false;
       renderSchedule(data.schedule);
     } catch (error) {
       if (state.epoch !== epoch) return;
       if (error.status === 401) {
-        showSession("login", "登录已过期，请重新登录后设置时间。");
+        showSession("login", "登录已过期，请重新登录后修改自动发送计划。");
         return;
       }
       if (error.status === 409) state.editingSchedule = false;
@@ -649,6 +678,10 @@
         if (!state.editingSchedule && !$("schedule-error").hidden) void refreshStatus();
       }
     }
+  }
+  $("schedule-form").addEventListener("submit", event => {
+    event.preventDefault();
+    void saveSchedule();
   });
   $("preview-button").addEventListener("click", () => startJob("preview"));
   $("send-button").addEventListener("click", () => startJob("send"));

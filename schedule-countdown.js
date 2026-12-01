@@ -13,6 +13,7 @@
   const pad = number => String(number).padStart(2, "0");
   let timer = null;
   let dailyTime = null;
+  let mode = null;
   let confirmedNext = NaN;
   let nextCheck = 0;
   let fetching = false;
@@ -20,12 +21,15 @@
   function update() {
     const now = Date.now();
     if (publicPage && !fetching && now >= nextCheck) void syncPublicTime();
-    if (!dailyTime) {
+    const ended = mode === "once" && Number.isFinite(confirmedNext) && confirmedNext <= now;
+    if (mode === "off" || !dailyTime || ended) {
+      const paused = mode === "off";
       for (const card of cards) {
         const value = card.querySelector("[data-countdown-value]");
-        value.textContent = "待同步";
+        value.textContent = paused ? "已关闭" : ended ? "已到计划时间" : "待同步";
         value.removeAttribute("aria-label");
-        card.querySelector("[data-countdown-next]").textContent = "尚未取得生效的每日计划";
+        card.querySelector("[data-countdown-next]").textContent = paused ? "暂无下次自动运行"
+          : ended ? "本次为单次计划，送达情况以发信回执为准" : "尚未取得生效的发送计划";
       }
       return;
     }
@@ -48,9 +52,11 @@
     }
   }
 
-  function useSchedule(time, nextRunTime) {
-    dailyTime = typeof time === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(time) ? time : null;
+  function useSchedule(scheduleMode, time, nextRunTime) {
+    mode = scheduleMode;
     confirmedNext = nextRunTime ? Date.parse(nextRunTime) : NaN;
+    const canCount = mode === "daily" || (mode === "once" && Number.isFinite(confirmedNext));
+    dailyTime = canCount && typeof time === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(time) ? time : null;
     update();
   }
 
@@ -61,7 +67,7 @@
       const response = await fetch("/api/agent?action=public-schedule", { cache: "no-store", credentials: "omit" });
       if (!response.ok) throw new Error("schedule_unavailable");
       const data = await response.json();
-      useSchedule(data.timezone === "Asia/Shanghai" ? data.time : null);
+      useSchedule(data.timezone === "Asia/Shanghai" ? data.mode : null, data.time, data.onceAt);
     } catch {
       useSchedule(null);
     } finally {
@@ -81,7 +87,11 @@
       timer = window.setInterval(update, 1000);
     }
   }
-  document.addEventListener("owner-schedule-updated", event => useSchedule(event.detail?.appliedTime, event.detail?.nextRunTime));
+  document.addEventListener("owner-schedule-updated", event => {
+    const schedule = event.detail;
+    useSchedule(schedule?.appliedMode, schedule?.appliedTime,
+      schedule?.appliedMode === "once" ? schedule.appliedOnceAt : schedule?.nextRunTime);
+  });
   document.addEventListener("visibilitychange", resume);
   window.addEventListener("pagehide", stop);
   window.addEventListener("pageshow", resume);

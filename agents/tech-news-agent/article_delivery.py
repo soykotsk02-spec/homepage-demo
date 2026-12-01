@@ -102,7 +102,7 @@ class ArticleLedger:
                     news_path = folder / "news.json"
                     news = json.loads(news_path.read_text(encoding="utf-8-sig")) if news_path.exists() else {"items": []}
                     sources = {canonical_url(item["url"]): item for item in news["items"]}
-                    if not report.get("items"):
+                    if not report.get("items") and not (report.get("kind") == "collection_notice" and report.get("items") == []):
                         raise ValueError()
                     state = "sent" if entry["status"] == "sent" else "uncertain"
                     for item in report["items"]:

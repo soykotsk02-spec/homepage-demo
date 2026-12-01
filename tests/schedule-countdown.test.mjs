@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 
 const source = await readFile(new URL('../schedule-countdown.js', import.meta.url), 'utf8');
 
-function mount(time, count = 2) {
+function mount(time, count = 2, fetchPublic = null) {
   let now = Date.parse(time);
   let nextId = 0;
   const intervals = new Map();
@@ -13,7 +13,8 @@ function mount(time, count = 2) {
   const cards = Array.from({ length: count }, () => {
     const value = { textContent: '', setAttribute(name, text) { this[name] = text; }, removeAttribute(name) { delete this[name]; } };
     const planned = { textContent: '' };
-    return { dataset: { agentCountdown: 'owner' }, value, planned, querySelector: key => key === '[data-countdown-value]' ? value : planned };
+    return { dataset: { agentCountdown: fetchPublic ? 'public' : 'owner' }, value, planned,
+      querySelector: key => key === '[data-countdown-value]' ? value : planned };
   });
   const document = { hidden: false, querySelectorAll: () => cards,
     addEventListener(name, callback) { listeners[name] = callback; } };
@@ -21,9 +22,11 @@ function mount(time, count = 2) {
     clearInterval(id) { intervals.delete(id); },
     addEventListener(name, callback) { listeners[name] = callback; } };
   class Clock extends Date { static now() { return now; } }
-  vm.runInNewContext(source, { document, window, Date: Clock, Intl });
+  vm.runInNewContext(source, { document, window, Date: Clock, Intl, fetch: fetchPublic });
   return { cards, intervals, document, listeners,
-    schedule(appliedTime, nextRunTime) { listeners['owner-schedule-updated']({ detail: { appliedTime, nextRunTime } }); },
+    schedule(appliedTime, nextRunTime, appliedMode = 'daily') {
+      listeners['owner-schedule-updated']({ detail: { appliedTime, nextRunTime, appliedMode, appliedOnceAt: appliedMode === 'once' ? nextRunTime : null } });
+    },
     time(value) { now = Date.parse(value); },
     tick() { for (const callback of intervals.values()) callback(); } };
 }
@@ -75,4 +78,50 @@ test('uses the confirmed custom time across midnight, and clears the clock on si
   assert.match(ui.cards[0].planned.textContent, /12月2日.*00:02/);
   ui.schedule(null);
   assert.equal(ui.cards[0].value.textContent, '待同步');
+});
+
+test('confirmed pause clears the countdown and resume uses the newly agreed time', () => {
+  const ui = mount('2026-12-01T23:59:00+08:00', 1);
+  ui.schedule('00:01', null, 'daily');
+  assert.equal(ui.cards[0].value.textContent, '00:02:00');
+  ui.schedule('00:01', null, 'off');
+  ui.time('2026-12-02T00:01:00+08:00');
+  ui.tick();
+  assert.equal(ui.cards[0].value.textContent, '已关闭');
+  assert.equal(ui.cards[0].value['aria-label'], undefined);
+  assert.equal(ui.cards[0].planned.textContent, '暂无下次自动运行');
+  ui.schedule('00:08', '2026-12-02T00:08:00+08:00', 'daily');
+  assert.equal(ui.cards[0].value.textContent, '00:07:00');
+});
+
+test('public page refreshes confirmed enable and pause without triggering work', async () => {
+  let mode = 'off';
+  const requests = [];
+  const fetchPublic = async (url, options) => {
+    requests.push([url, options.method ?? 'GET']);
+    return { ok: true, json: async () => ({ mode, time: '08:01', timezone: 'Asia/Shanghai' }) };
+  };
+  const ui = mount('2026-12-01T07:59:00+08:00', 1, fetchPublic);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.cards[0].value.textContent, '已关闭');
+  mode = 'daily';
+  ui.time('2026-12-01T08:00:00+08:00');
+  ui.tick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.cards[0].value.textContent, '00:01:00');
+  assert.deepEqual(requests, Array(2).fill(['/api/agent?action=public-schedule', 'GET']));
+});
+
+test('a one-time plan stops at its scheduled date, including after reopening the page a day later', () => {
+  const ui = mount('2026-12-01T23:59:00+08:00', 1);
+  ui.schedule('00:02', '2026-12-02T00:02:00+08:00', 'once');
+  assert.equal(ui.cards[0].value.textContent, '00:03:00');
+  ui.time('2026-12-02T00:02:00+08:00');
+  ui.tick();
+  assert.equal(ui.cards[0].value.textContent, '已到计划时间');
+  ui.time('2026-12-03T00:01:00+08:00');
+  ui.listeners.pageshow();
+  assert.equal(ui.cards[0].value.textContent, '已到计划时间');
+  ui.schedule('00:02', null, 'off');
+  assert.equal(ui.cards[0].value.textContent, '已关闭');
 });

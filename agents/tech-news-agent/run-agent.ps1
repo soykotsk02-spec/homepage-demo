@@ -15,6 +15,14 @@ switch($Mode){
    $taskArgs+=@('--demo-id',$DemoId)
   }
   if($Scheduled){$taskArgs+=@('--trigger','windows_task')}
+  if($Scheduled -and $Mode -eq 'daily'){
+   $occurrence=& (Join-Path $PSScriptRoot 'daily-schedule.ps1') -GetOccurrence
+   if(!$occurrence){exit 0}
+   $slot=$occurrence|ConvertFrom-Json
+   $registered=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'schedule-daily.json') -Raw | ConvertFrom-Json
+   if(!$registered.revision -or $registered.mode -cne $slot.mode -or $registered.time -cne $slot.scheduledFor.Substring(11)){exit 0}
+   $taskArgs+=@('--scheduled-for',$slot.scheduledFor,'--schedule-mode',$slot.mode,'--schedule-revision',([string]$registered.revision))
+  }
  }
 }
 & $taskPython @taskArgs

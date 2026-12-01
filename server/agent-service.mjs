@@ -142,7 +142,8 @@ function publicQuota(state, now, emailHash, ipHash, jobId) {
  * raw local-library chunks, file inventories, paths, mail addresses, or logs. */
 export function sanitizeReport(input) {
   const report = object(input, 'invalid_report');
-  if (!Array.isArray(report.items) || report.items.length < 1 || report.items.length > 15) problem(400, 'invalid_report');
+  const notice = report.kind === 'collection_notice';
+  if (!Array.isArray(report.items) || (notice ? report.items.length !== 0 : report.items.length < 1 || report.items.length > 15)) problem(400, 'invalid_report');
   const seen = new Set();
   const items = report.items.map(raw => {
     object(raw, 'invalid_report');
@@ -167,6 +168,7 @@ export function sanitizeReport(input) {
   if (!Array.isArray(connections) || connections.length > 3) problem(400, 'invalid_report');
   const result = {
     schemaVersion: 1, runId: id(report.runId, 'invalid_report'),
+    ...(notice ? { kind: 'collection_notice' } : {}),
     title: safeText(report.title ?? '每日科技简报', 200),
     generatedAtUtc: iso(report.generatedAtUtc ?? report.generatedAt, 'invalid_report'),
     overview: safeText(report.overview, 3000), items,
@@ -281,30 +283,80 @@ function clockTime(value) {
   if (typeof value !== 'string' || value.length !== 5 || !DAILY_TIME.test(value)) problem(400, 'invalid_schedule_time');
   return value;
 }
+function schedulePreference(saved = {}) {
+  // A pre-switch schedule gets one new revision. An acknowledgement of its
+  // former time-only schedule can never count as consent to automatic mail.
+  const mode = saved.mode ?? (saved.enabled ? 'daily' : 'off');
+  return { mode, enabled: mode !== 'off', time: saved.time ?? saved.appliedTime ?? '09:00',
+    onceAt: mode === 'once' ? saved.onceAt : null,
+    revision: (saved.revision ?? 0) + (saved.mode === undefined ? 1 : 0) };
+}
+function upcomingBeijingMinute(time, now) {
+  const today = new Date(now + 8 * 3_600_000).toISOString().slice(0, 10);
+  const chosen = Date.parse(`${today}T${time}:00+08:00`);
+  return new Date(chosen <= now ? chosen + 86_400_000 : chosen).toISOString();
+}
 function scheduleView(saved = {}) {
+  const desired = schedulePreference(saved);
   const appliedTime = saved.appliedTime ?? '09:00';
-  const time = saved.time ?? appliedTime;
-  const revision = saved.revision ?? 0;
-  const synchronized = (saved.appliedRevision ?? 0) === revision && appliedTime === time;
-  return { time, appliedTime, revision, status: saved.error ? 'error' : synchronized ? 'applied' : 'pending',
-    error: saved.error ?? null, nextRunTime: saved.nextRunTime ?? null, timezone: 'Asia/Shanghai', execution: 'local' };
+  const appliedMode = saved.appliedMode ?? ((saved.appliedEnabled ?? Boolean(saved.nextRunTime)) ? 'daily' : 'off');
+  const appliedEnabled = appliedMode !== 'off';
+  const appliedOnceAt = appliedMode === 'once' ? saved.appliedOnceAt : null;
+  const synchronized = saved.appliedRevision === desired.revision && appliedMode === desired.mode
+    && appliedTime === desired.time && appliedOnceAt === desired.onceAt;
+  const error = saved.mode === undefined ? null : saved.error ?? null;
+  return { ...desired, appliedTime, appliedMode, appliedEnabled, appliedOnceAt, status: error ? 'error' : synchronized ? 'applied' : 'pending', error,
+    nextRunTime: appliedEnabled ? saved.nextRunTime ?? null : null, timezone: 'Asia/Shanghai', execution: 'local' };
 }
 function reportedSchedule(input) {
   const data = object(input);
-  onlyKeys(data, ['revision', 'time', 'nextRunTime', 'error']);
+  onlyKeys(data, ['revision', 'mode', 'onceAt', 'enabled', 'time', 'nextRunTime', 'error']);
   if (!Number.isSafeInteger(data.revision) || data.revision < 0) problem(400, 'invalid_schedule_state');
   if (data.error != null && !['schedule_apply_failed', 'schedule_read_failed'].includes(data.error)) problem(400, 'invalid_schedule_state');
-  if (data.error && data.time === null && data.nextRunTime === null) return { ...data };
-  return { revision: data.revision, time: clockTime(data.time), nextRunTime: iso(data.nextRunTime, 'invalid_schedule_state'), error: data.error ?? null };
+  if (data.enabled !== undefined && typeof data.enabled !== 'boolean' && !(data.enabled === null && data.error && data.time === null)) problem(400, 'invalid_schedule_state');
+  if (data.mode !== undefined && !['off', 'daily', 'once'].includes(data.mode) && !(data.mode === null && data.error && data.time === null)) problem(400, 'invalid_schedule_state');
+  if (data.mode != null && typeof data.enabled === 'boolean' && data.enabled !== (data.mode !== 'off')) problem(400, 'invalid_schedule_state');
+  if (data.mode !== 'once' && data.onceAt != null) problem(400, 'invalid_schedule_state');
+  if (data.error && data.time === null && data.nextRunTime === null) return data;
+  const time = clockTime(data.time);
+  const observedMode = data.mode ?? (data.enabled === false ? 'off' : 'daily');
+  const onceAt = observedMode === 'once' ? iso(data.onceAt, 'invalid_schedule_state') : null;
+  if (onceAt && new Date(Date.parse(onceAt) + 8 * 3_600_000).toISOString().slice(11, 16) !== time) problem(400, 'invalid_schedule_state');
+  if (observedMode === 'off' && data.nextRunTime !== null) problem(400, 'invalid_schedule_state');
+  const nextRunTime = observedMode !== 'daily' && data.nextRunTime === null ? null : iso(data.nextRunTime, 'invalid_schedule_state');
+  if (onceAt && nextRunTime && nextRunTime !== onceAt) problem(400, 'invalid_schedule_state');
+  return { ...data, time, onceAt, nextRunTime, error: data.error ?? null };
 }
 function updateScheduleFromWorker(state, report) {
   const saved = state.dailySchedule ??= {};
-  const revision = saved.revision ?? 0;
+  if (saved.mode === undefined) {
+    // Preserve the installed time on first contact even if Redis has not
+    // previously stored a schedule. A reconnected worker may have a revision
+    // from a former installation; its new opt-out must supersede that revision.
+    const desired = schedulePreference(saved);
+    desired.revision = Math.max(desired.revision, report.revision + 1);
+    desired.time = saved.time ?? saved.appliedTime ?? report.time ?? desired.time;
+    Object.assign(saved, desired, { error: null });
+  }
+  const revision = saved.revision;
   // An acknowledgement can cross a newer owner edit. Keep its observed clock
   // for the public countdown, but only the current revision can finish the edit.
   if (report.revision > revision || report.revision < (saved.appliedRevision ?? 0)) return;
+  if (report.mode === undefined) {
+    // A legacy worker only knows about enabled triggers. It may describe the
+    // old clock while the upgrade is pending, but cannot confirm either switch.
+    if (saved.appliedMode === undefined && report.time !== null) {
+      saved.appliedTime = report.time;
+      saved.nextRunTime = report.nextRunTime;
+      saved.appliedEnabled = report.enabled ?? true;
+    }
+    return;
+  }
   if (report.time !== null) {
     saved.appliedTime = report.time;
+    saved.appliedMode = report.mode;
+    saved.appliedEnabled = report.mode !== 'off';
+    saved.appliedOnceAt = report.onceAt;
     saved.nextRunTime = report.nextRunTime;
     if (!report.error) saved.appliedRevision = report.revision;
   }
@@ -385,12 +437,13 @@ export function createAgentService({ env = process.env, store, now = Date.now, m
       const method = String(request.method ?? 'GET').toUpperCase();
       let action;
       try { action = new URL(request.url, config.origin).searchParams.get('action'); } catch { problem(400, 'invalid_request'); }
-      if (!['login', 'logout', 'status', 'start', 'schedule', 'public-schedule', 'public-start', 'public-status', 'poll', 'update', 'publish'].includes(action)) problem(404, 'not_found');
+      if (!['login', 'logout', 'status', 'start', 'schedule', 'schedule-permission', 'schedule-finish', 'public-schedule', 'public-start', 'public-status', 'poll', 'update', 'publish'].includes(action)) problem(404, 'not_found');
       const allowedMethod = ['status', 'public-schedule'].includes(action) ? 'GET' : 'POST';
       if (method !== allowedMethod) return response(405, { error: 'method_not_allowed' }, { Allow: allowedMethod });
       if (action === 'public-schedule') {
         const schedule = scheduleView((await backingStore.readSchedule()) ?? {});
-        return response(200, { time: schedule.appliedTime, timezone: schedule.timezone });
+        return response(200, { mode: schedule.appliedMode, enabled: schedule.appliedEnabled, time: schedule.appliedTime,
+          onceAt: schedule.appliedOnceAt, timezone: schedule.timezone });
       }
       const ownerAction = ['login', 'logout', 'status', 'start', 'schedule'].includes(action);
       const publicAction = ['public-start', 'public-status'].includes(action);
@@ -428,17 +481,25 @@ export function createAgentService({ env = process.env, store, now = Date.now, m
         return response(200, await backingStore.transact(state => { expireQueue(state, currentTime); return viewState(state, currentTime); }));
       }
       if (action === 'schedule') {
-        onlyKeys(body, ['time', 'ifRevision']);
+        onlyKeys(body, ['time', 'mode', 'enabled', 'ifRevision']);
         const time = clockTime(body.time);
+        if (body.enabled !== undefined && typeof body.enabled !== 'boolean') problem(400, 'invalid_schedule_state');
+        if (body.mode !== undefined && !['off', 'daily', 'once'].includes(body.mode)) problem(400, 'invalid_schedule_state');
+        if (body.mode !== undefined && body.enabled !== undefined && body.enabled !== (body.mode !== 'off')) problem(400, 'invalid_schedule_state');
         if (body.ifRevision !== undefined && (!Number.isSafeInteger(body.ifRevision) || body.ifRevision < 0)) problem(400, 'invalid_schedule_state');
         const schedule = await backingStore.transact(state => {
           const saved = state.dailySchedule ??= {};
-          if (body.ifRevision !== undefined && body.ifRevision !== (saved.revision ?? 0)) problem(409, 'schedule_conflict');
-          if (saved.time !== time) {
-            saved.revision = (saved.revision ?? 0) + 1;
-            saved.time = time;
-            saved.error = null;
-          }
+          const previous = schedulePreference(saved);
+          let mode = body.mode ?? previous.mode;
+          if (body.mode === undefined && body.enabled === false) mode = 'off';
+          if (body.mode === undefined && body.enabled === true && mode === 'off') mode = 'daily';
+          const changed = previous.time !== time || previous.mode !== mode;
+          if (body.ifRevision !== undefined && body.ifRevision !== previous.revision &&
+              (changed || previous.revision !== body.ifRevision + 1)) problem(409, 'schedule_conflict');
+          if (changed || saved.mode === undefined) Object.assign(saved, {
+            time, mode, enabled: mode !== 'off', onceAt: mode === 'once' ? upcomingBeijingMinute(time, currentTime) : null,
+            revision: previous.revision + (changed ? 1 : 0), error: null,
+          });
           return scheduleView(saved);
         });
         return response(200, { schedule });
@@ -500,6 +561,25 @@ export function createAgentService({ env = process.env, store, now = Date.now, m
         return response(outcome.status, outcome.body);
       }
       if (!equalSecret(body.workerId, config.workerId)) problem(403, 'worker_mismatch');
+      if (action === 'schedule-permission') {
+        onlyKeys(body, ['workerId']);
+        return response(200, schedulePreference((await backingStore.readSchedule()) ?? {}));
+      }
+      if (action === 'schedule-finish') {
+        onlyKeys(body, ['workerId', 'revision', 'onceAt']);
+        if (!Number.isSafeInteger(body.revision) || body.revision < 1) problem(400, 'invalid_schedule_state');
+        const onceAt = iso(body.onceAt, 'invalid_schedule_state');
+        const result = await backingStore.transact(state => {
+          const desired = schedulePreference(state.dailySchedule);
+          const finished = desired.mode === 'once' && desired.revision === body.revision && desired.onceAt === onceAt;
+          if (finished) {
+            if (currentTime < Date.parse(onceAt)) problem(409, 'schedule_not_due');
+            Object.assign(state.dailySchedule, { mode: 'off', enabled: false, onceAt: null, revision: desired.revision + 1, error: null });
+          }
+          return { finished, ...schedulePreference(state.dailySchedule) };
+        });
+        return response(200, result);
+      }
       if (action === 'poll') {
         onlyKeys(body, ['workerId', 'scheduleState']);
         const observed = body.scheduleState === undefined ? null : reportedSchedule(body.scheduleState);
@@ -507,7 +587,8 @@ export function createAgentService({ env = process.env, store, now = Date.now, m
           expireQueue(state, currentTime); touchWorker(state, currentTime);
           if (observed) updateScheduleFromWorker(state, observed);
           const saved = state.dailySchedule;
-          const needsSync = observed && saved?.time && (observed.revision !== saved.revision || observed.time !== saved.time || observed.error);
+          const needsSync = observed && observed.mode !== undefined && (observed.revision !== saved.revision
+            || observed.mode !== saved.mode || observed.onceAt !== saved.onceAt || observed.time !== saved.time || observed.error);
           if (state.activeJob?.status === 'queued') {
             state.activeJob.status = 'running'; state.activeJob.phase = 'collect'; state.activeJob.updatedAt = new Date(currentTime).toISOString();
           }
@@ -515,7 +596,7 @@ export function createAgentService({ env = process.env, store, now = Date.now, m
           state.worker.activeJobId = job?.id ?? null; state.worker.phase = job?.phase ?? 'idle';
           // Public delivery adds a validated recipient and literal filter preferences.
           return { job: job ? { id: job.id, mode: job.mode, ...(job.mode === 'public-send' ? { recipient: job.recipient, ...jobPreferences(job) } : {}) } : null, pollSeconds: 30,
-            ...(needsSync ? { desiredSchedule: { revision: saved.revision, time: saved.time } } : {}) };
+            ...(needsSync ? { desiredSchedule: schedulePreference(saved) } : {}) };
         });
         return response(200, result);
       }
@@ -541,6 +622,7 @@ export function createAgentService({ env = process.env, store, now = Date.now, m
       if (body.error !== undefined && body.error !== null && (typeof body.error !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(body.error))) problem(400, 'invalid_request');
       const runId = body.runId === undefined ? undefined : id(body.runId);
       const report = body.report === undefined ? null : sanitizeReport(body.report);
+      if (report?.kind === 'collection_notice') problem(400, 'scheduled_notice_only');
       if (report && (body.status !== 'completed' || (runId && report.runId !== runId))) problem(400, 'invalid_request');
       const outcome = await backingStore.transact(state => {
         expireQueue(state, currentTime); touchWorker(state, currentTime);

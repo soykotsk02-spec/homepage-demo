@@ -141,19 +141,19 @@ test('offline worker prevents queueing and heartbeat establishes online state', 
   assert.equal((await f.owner('status')).body.worker.online, false);
 });
 
-test('existing accounts retain the Beijing 09:00 schedule and public reads expose only the applied time', async () => {
+test('automatic delivery starts off and public reads expose only the confirmed schedule', async () => {
   const f = fixture();
   delete f.store.state.dailySchedule;
   await f.login();
   assert.deepEqual((await f.owner('status')).body.schedule, {
-    time: '09:00', appliedTime: '09:00', revision: 0, nextRunTime: null,
-    status: 'applied', error: null, timezone: 'Asia/Shanghai', execution: 'local',
+    mode: 'off', enabled: false, time: '09:00', onceAt: null, appliedTime: '09:00', appliedMode: 'off', appliedEnabled: false,
+    appliedOnceAt: null, revision: 1, nextRunTime: null, status: 'pending', error: null, timezone: 'Asia/Shanghai', execution: 'local',
   });
   // A visit to the public homepage must not take the worker's state write lock.
   f.store.transact = () => { throw new Error('public read attempted a transaction'); };
   const publicRead = await f.request('public-schedule');
   assert.equal(publicRead.status, 200);
-  assert.deepEqual(publicRead.body, { time: '09:00', timezone: 'Asia/Shanghai' });
+  assert.deepEqual(publicRead.body, { mode: 'off', enabled: false, time: '09:00', onceAt: null, timezone: 'Asia/Shanghai' });
 });
 
 test('only a signed-in owner on the site may save a valid minute of the day', async () => {
@@ -167,7 +167,10 @@ test('only a signed-in owner on the site may save a valid minute of the day', as
     assert.equal((await f.owner('schedule', { time })).status, 400, String(time));
   }
   assert.equal((await f.owner('schedule', { time: '09:00', appliedTime: '23:59' })).status, 400);
-  assert.equal((await f.owner('status')).body.schedule.revision, 0);
+  for (const update of [{enabled:'false'}, {mode:'sometimes'}, {enabled:true,mode:'off'}, {onceAt:'2026-01-01'}]) {
+    assert.equal((await f.owner('schedule', { time:'09:00', ...update })).status, 400);
+  }
+  assert.equal((await f.owner('status')).body.schedule.revision, 1);
 });
 
 test('offline saves are idempotent and public reads follow the last time observed on Windows', async () => {
@@ -175,18 +178,18 @@ test('offline saves are idempotent and public reads follow the last time observe
   await f.login();
   const initial = (await f.owner('schedule', { time: '09:00' })).body.schedule;
   assert.equal(initial.revision, 1);
-  const first = await f.owner('schedule', { time: '23:59' });
+  const first = await f.owner('schedule', { mode: 'daily', time: '23:59' });
   assert.equal(first.status, 200);
   assert.equal(first.body.schedule.status, 'pending');
   assert.equal(first.body.schedule.appliedTime, '09:00');
   const latest = await f.owner('schedule', { time: '00:00' });
-  const desired = { revision: first.body.schedule.revision + 1, time: '00:00' };
+  const desired = { revision: first.body.schedule.revision + 1, time: '00:00', enabled: true, mode: 'daily', onceAt: null };
   assert.equal(latest.body.schedule.revision, desired.revision);
   assert.deepEqual((await f.owner('schedule', { time: '00:00' })).body.schedule, latest.body.schedule);
   assert.deepEqual((await f.worker('poll')).body, { job: null, pollSeconds: 30 });
   assert.equal((await f.request('public-schedule')).body.time, '09:00');
   const previousRegistration = {
-    revision: first.body.schedule.revision, time: '23:59', nextRunTime: '2026-09-27T23:59:00+08:00',
+    revision: first.body.schedule.revision, mode: 'daily', time: '23:59', nextRunTime: '2026-09-27T23:59:00+08:00',
   };
   const staleAck = await f.worker('poll', { scheduleState: previousRegistration });
   assert.deepEqual(staleAck.body.desiredSchedule, desired);
@@ -200,7 +203,7 @@ test('offline saves are idempotent and public reads follow the last time observe
   assert.equal(applied.status, 'applied');
   assert.equal(applied.appliedTime, '00:00');
   assert.equal(Date.parse(applied.nextRunTime), Date.parse(nextRunTime));
-  assert.deepEqual((await f.request('public-schedule')).body, { time: '00:00', timezone: 'Asia/Shanghai' });
+  assert.deepEqual((await f.request('public-schedule')).body, { time: '00:00', timezone: 'Asia/Shanghai', mode: 'daily', enabled: true, onceAt: null });
   assert.deepEqual((await f.owner('schedule', { time: '00:00' })).body.schedule, applied);
   await f.worker('poll', { scheduleState: previousRegistration });
   assert.deepEqual((await f.owner('status')).body.schedule, applied);
@@ -209,8 +212,8 @@ test('offline saves are idempotent and public reads follow the last time observe
 test('a stale browser tab cannot overwrite a newer daily time', async () => {
   const f = fixture();
   await f.login();
-  assert.equal((await f.owner('schedule', {time:'12:15', ifRevision:0})).status, 200);
-  assert.equal((await f.owner('schedule', {time:'12:45', ifRevision:0})).status, 409);
+  assert.equal((await f.owner('schedule', {time:'12:15', ifRevision:1})).status, 200);
+  assert.equal((await f.owner('schedule', {time:'12:45', ifRevision:1})).status, 409);
   assert.equal((await f.owner('schedule', {time:'12:45', ifRevision:-1})).status, 400);
   assert.equal((await f.owner('status')).body.schedule.time, '12:15');
 });
@@ -218,10 +221,10 @@ test('a stale browser tab cannot overwrite a newer daily time', async () => {
 test('a worker registration error retains the applied time and retries the same revision', async () => {
   const f = fixture();
   await f.login();
-  const { revision } = (await f.owner('schedule', { time: '17:42' })).body.schedule;
-  const desired = { revision, time: '17:42' };
+  const { revision } = (await f.owner('schedule', { time: '17:42', mode: 'daily' })).body.schedule;
+  const desired = { revision, time: '17:42', mode:'daily', enabled:true, onceAt:null };
   const failure = await f.worker('poll', { scheduleState: {
-    revision, time: null, nextRunTime: null, error: 'schedule_apply_failed',
+    revision, mode:null, enabled:null, time: null, nextRunTime: null, error: 'schedule_apply_failed',
   } });
   assert.equal(failure.status, 200);
   assert.deepEqual(failure.body.desiredSchedule, desired);
@@ -236,6 +239,106 @@ test('a worker registration error retains the applied time and retries the same 
   assert.equal(applied.status, 'applied');
   assert.equal(applied.error, null);
   assert.equal(applied.appliedTime, '17:42');
+});
+
+test('legacy daily schedules keep their time but require an affirmative opt-in after migration', async () => {
+  const f = fixture();
+  const nextRunTime = '2026-09-27T19:50:00+08:00';
+  f.store.state.dailySchedule = {revision:8, appliedRevision:8, time:'19:50', appliedTime:'19:50', nextRunTime};
+  await f.login();
+  const old = (await f.owner('status')).body.schedule;
+  assert.equal(old.mode, 'off');
+  assert.equal(old.appliedMode, 'daily');
+  assert.equal(old.status, 'pending');
+  const legacy = {revision:8, time:'19:50', nextRunTime};
+  assert.equal((await f.worker('poll', {scheduleState:legacy})).body.desiredSchedule, undefined);
+  const desired = {time:'19:50', mode:'off', enabled:false, onceAt:null, revision:9};
+  assert.deepEqual((await f.worker('poll', {scheduleState:{...legacy, mode:'daily'}})).body.desiredSchedule, desired);
+  // Older open browser tabs may save an hour but cannot turn sending back on.
+  assert.equal((await f.owner('schedule', {time:'19:50'})).body.schedule.mode, 'off');
+  await f.worker('poll', {scheduleState:{...desired, nextRunTime:null}});
+  await f.worker('poll', {scheduleState:legacy});
+  assert.equal((await f.owner('status')).body.schedule.status, 'applied');
+  assert.deepEqual((await f.request('public-schedule')).body, {time:'19:50',mode:'off',enabled:false,onceAt:null,timezone:'Asia/Shanghai'});
+  assert.equal((await f.worker('poll', {scheduleState:{...desired, nextRunTime}})).status, 400);
+});
+
+test('worker permission reads the latest owner preference without touching a job or heartbeat', async () => {
+  const f = fixture();
+  await f.login();
+  const expected = {mode:'off',enabled:false,revision:1,time:'09:00',onceAt:null};
+  assert.equal((await f.request('schedule-permission', {workerId:ENV.AGENT_WORKER_ID})).status, 401);
+  assert.equal((await f.owner('schedule-permission', {workerId:ENV.AGENT_WORKER_ID})).status, 401);
+  assert.equal((await f.worker('schedule-permission', {workerId:'wrong'})).status, 403);
+  f.store.transact = () => { throw new Error('permission read cannot mutate state'); };
+  assert.deepEqual((await f.worker('schedule-permission')).body, expected);
+  assert.equal(f.store.state.worker.lastSeenAt, null);
+});
+
+test('one-time delivery stores an absolute Beijing minute and finishes once, even across a retry', async () => {
+  const f = fixture();
+  await f.login();
+  const request = {mode:'once', time:'09:01', ifRevision:1};
+  const plan = (await f.owner('schedule', request)).body.schedule;
+  assert.equal(plan.onceAt, '2026-09-27T01:01:00.000Z');
+  const permission = {mode:'once',enabled:true,time:'09:01',onceAt:plan.onceAt,revision:plan.revision};
+  assert.deepEqual((await f.worker('schedule-permission')).body, permission);
+  await f.worker('poll', {scheduleState:{...permission, nextRunTime:permission.onceAt}});
+  assert.deepEqual((await f.request('public-schedule')).body, {
+    mode:'once', enabled:true, time:'09:01', onceAt:permission.onceAt, timezone:'Asia/Shanghai',
+  });
+  const finish = {revision:plan.revision, onceAt:plan.onceAt};
+  assert.equal((await f.owner('schedule-finish', {...finish, workerId:ENV.AGENT_WORKER_ID})).status, 401);
+  assert.equal((await f.worker('schedule-finish', finish)).status, 409);
+  f.advance(60_001);
+  assert.equal((await f.owner('schedule', request)).body.schedule.onceAt, plan.onceAt);
+  const running = await f.worker('poll', {scheduleState:{...permission, nextRunTime:null}});
+  assert.equal(running.status, 200);
+  assert.equal(running.body.desiredSchedule, undefined);
+  assert.equal((await f.worker('schedule-finish', {...finish, onceAt:'2026-09-26T01:01:00Z'})).body.finished, false);
+  const stopped = {mode:'off',enabled:false,time:'09:01',onceAt:null,revision:plan.revision+1};
+  assert.deepEqual((await f.worker('schedule-finish', finish)).body, {finished:true, ...stopped});
+  assert.deepEqual((await f.worker('schedule-finish', finish)).body, {finished:false, ...stopped});
+  assert.equal((await f.owner('schedule', request)).status, 409);
+  const later = (await f.owner('schedule', {mode:'once', time:'09:01', ifRevision:stopped.revision})).body.schedule;
+  assert.equal(later.onceAt, '2026-09-28T01:01:00.000Z');
+  assert.equal((await f.worker('schedule-finish', finish)).body.revision, later.revision);
+  const current = (await f.worker('schedule-permission')).body;
+  assert.equal(current.mode, 'once');
+  assert.equal(current.onceAt, later.onceAt);
+});
+
+test('an overdue one-time plan keeps its original slot until the computer finishes or the owner cancels', async () => {
+  const f = fixture();
+  await f.login();
+  f.advance((14 * 60 + 59) * 60_000); // Beijing 23:59
+  await f.login();
+  const once = (await f.owner('schedule', {mode:'once', time:'00:02'})).body.schedule;
+  assert.equal(once.onceAt, '2026-09-27T16:02:00.000Z');
+  f.advance(3 * 86_400_000);
+  assert.equal((await f.worker('schedule-permission')).body.onceAt, once.onceAt);
+  const clock = {revision:0, mode:'off', time:'09:00', nextRunTime:null};
+  assert.equal((await f.worker('poll', {scheduleState:clock})).body.desiredSchedule.onceAt, once.onceAt);
+  await f.login();
+  const off = (await f.owner('schedule', {time:'00:02', mode:'off', ifRevision:once.revision})).body.schedule;
+  assert.equal((await f.worker('schedule-permission')).body.mode, 'off');
+  const stale = await f.worker('schedule-finish', {revision:once.revision, onceAt:once.onceAt});
+  assert.equal(stale.body.finished, false);
+  assert.equal(stale.body.revision, off.revision);
+});
+
+test('scheduled collection notices may contain no items only with an explicit kind', async () => {
+  const report = {...fixtureReport(), items:[], localConnections:[]};
+  assert.throws(() => sanitizeReport(report));
+  const notice = {...report, kind:'collection_notice'};
+  assert.equal(sanitizeReport(notice).kind, 'collection_notice');
+  assert.throws(() => sanitizeReport({...notice, overview:''}));
+  assert.throws(() => sanitizeReport({...fixtureReport(), kind:'collection_notice'}));
+  const f = fixture();
+  assert.equal((await f.worker('publish', {runId:notice.runId, report:notice, mailSent:true, completedAt:new Date(f.time()).toISOString()})).status, 200);
+  assert.equal(f.store.state.latestReport.kind, 'collection_notice');
+  const job = await started(f, 'send');
+  assert.equal((await f.worker('update', {jobId:job.id, status:'completed', phase:'complete', report:notice, mailSent:true})).status, 400);
 });
 
 test('simultaneous duplicate request IDs yield exactly the same job', async () => {

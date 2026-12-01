@@ -25,9 +25,10 @@ RUN_ID = "20260927T010203000001Z"
 
 
 def batch(run_id=RUN_ID):
-    return {"runId": run_id, "generatedAtUtc": "2026-09-27T01:02:04+00:00", "items": [{
+    captured = datetime.now(timezone.utc)
+    return {"runId": run_id, "generatedAtUtc": captured.isoformat(), "items": [{
         "id": "public-one", "sourceId": "rss", "sourceName": "公开来源", "title": "Public captured headline",
-        "url": "https://example.com/news", "publishedAtUtc": (datetime.now(timezone.utc)-timedelta(hours=1)).isoformat(), "summary": "Public RSS excerpt."}]}
+        "url": "https://example.com/news", "publishedAtUtc": (captured-timedelta(hours=1)).isoformat(), "summary": "Public RSS excerpt."}]}
 
 
 def result():

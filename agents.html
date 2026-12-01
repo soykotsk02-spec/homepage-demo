@@ -96,14 +96,21 @@
             <h2>新闻有来处，<br>学习有下一步。</h2>
             <p>从公开新闻与本地资料中，整理值得关注的联系。</p>
             <div class="schedule-line"><span class="schedule-icon" aria-hidden="true">◷</span><span id="schedule-label">每日计划待同步</span><span class="schedule-location">电脑执行</span></div>
-            <div class="agent-countdown" data-agent-countdown="owner"><p>距下次自动运行</p><strong data-countdown-value>待同步</strong><p data-countdown-next>正在读取每日计划</p></div>
+            <div class="agent-countdown" data-agent-countdown="owner"><p>自动发送计划</p><strong data-countdown-value>待同步</strong><p data-countdown-next>正在读取发送计划</p></div>
             <form id="schedule-form" class="schedule-form">
-              <label for="schedule-time">每日简报启动时间（北京时间）</label>
+              <fieldset id="schedule-modes" class="schedule-modes" disabled>
+                <legend>自动发送方式</legend>
+                <label><input id="schedule-mode-off" type="radio" name="schedule-mode" value="off" checked>不发送</label>
+                <label><input id="schedule-mode-once" type="radio" name="schedule-mode" value="once">仅发送一次</label>
+                <label><input id="schedule-mode-daily" type="radio" name="schedule-mode" value="daily">每天自动发送</label>
+              </fieldset>
+              <label for="schedule-time">简报启动时间（北京时间）</label>
               <div class="schedule-fields">
                 <input id="schedule-time" name="time" type="time" step="60" required disabled aria-describedby="schedule-help">
-                <button id="schedule-save" class="button" type="submit" disabled><span class="button-spinner" aria-hidden="true"></span><span data-button-label>保存时间</span></button>
+                <button id="schedule-save" class="button" type="submit" disabled><span class="button-spinner" aria-hidden="true"></span><span data-button-label>保存设置</span></button>
               </div>
-              <p id="schedule-help">电脑每天到点开始整理新闻，简报生成后自动发到邮箱。</p>
+              <p id="schedule-help">每次到点都会重新抓取新闻并发送简报。选择「不发送」会立即提交停止请求。</p>
+              <p id="schedule-draft" role="status" hidden>设置尚未保存。</p>
               <p id="schedule-feedback" role="status" aria-live="polite"></p>
               <p id="schedule-error" role="alert" hidden></p>
             </form>
@@ -134,11 +141,11 @@
         </section>
 
         <section class="progress-panel panel" aria-labelledby="progress-heading">
-          <div class="section-heading"><div><p class="section-kicker">LIVE PROGRESS</p><h2 id="progress-heading">运行进度</h2></div><span id="phase-label" class="phase-label" aria-live="polite">暂无正在运行的任务</span></div>
+          <div class="section-heading"><div><p class="section-kicker">LIVE PROGRESS</p><h2 id="progress-heading">网页任务进度</h2></div><span id="phase-label" class="phase-label" aria-live="polite">暂无正在运行的网页任务</span></div>
           <ol id="progress-list" class="progress-list" aria-label="执行阶段">
             <li data-step="collect"><span class="step-dot">1</span><span>采集新闻</span></li><li data-step="local"><span class="step-dot">2</span><span>读取资料</span></li><li data-step="analyze"><span class="step-dot">3</span><span>分析联系</span></li><li data-step="render"><span class="step-dot">4</span><span>生成简报</span></li><li data-step="send"><span class="step-dot">5</span><span>发送邮件</span></li>
           </ol>
-          <p id="progress-detail" class="muted">开始任务后，这里会显示电脑返回的实际进度。</p>
+          <p id="progress-detail" class="muted">这里显示从网页启动的任务。自动发送的结果见下方最新简报。</p>
           <p id="job-error" class="inline-error" role="alert" hidden></p>
         </section>
 
@@ -148,15 +155,15 @@
           <div id="report-content" hidden>
             <div class="report-intro"><h3 id="report-title"></h3><p id="report-overview"></p></div>
             <div id="news-list" class="news-list"></div>
-            <section class="local-panel" aria-labelledby="local-heading"><p class="section-kicker">FROM YOUR LIBRARY</p><h3 id="local-heading">结合你的本地资料</h3><div id="local-list"></div><p id="local-limitations" class="local-limitations"></p></section>
+            <section id="local-panel" class="local-panel" aria-labelledby="local-heading"><p class="section-kicker">FROM YOUR LIBRARY</p><h3 id="local-heading">结合你的本地资料</h3><div id="local-list"></div><p id="local-limitations" class="local-limitations"></p></section>
             <section id="learning-panel" class="learning-panel" aria-labelledby="learning-heading"><span aria-hidden="true">✳</span><div><h3 id="learning-heading">今天，动手做一件小事</h3><ul id="learning-list"></ul></div></section>
             <p id="source-note" class="source-note"></p>
           </div>
         </section>
 
         <section class="history-section" aria-labelledby="history-heading">
-          <div class="section-heading"><div><p class="section-kicker">ONE STEP AT A TIME</p><h2 id="history-heading">运行记录</h2></div><span class="section-meta">最近 20 次</span></div>
-          <div id="history-empty" class="empty-history panel">暂无运行记录。每次真实提交的任务都会在这里留下进度与结果。</div>
+          <div class="section-heading"><div><p class="section-kicker">ONE STEP AT A TIME</p><h2 id="history-heading">网页任务记录</h2></div><span class="section-meta">最近 20 次</span></div>
+          <div id="history-empty" class="empty-history panel">暂无网页任务记录。</div>
           <ol id="history-list" class="history-list" aria-label="历史任务"></ol>
         </section>
       </div>

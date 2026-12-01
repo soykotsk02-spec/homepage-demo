@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from urllib.request import Request, urlopen
 from uuid import UUID
 
-from agent import exclusive_lock
+from agent import BEIJING, exclusive_lock
 from analyzer import AnalysisError
 
 ROOT = Path(__file__).resolve().parent
@@ -70,7 +70,7 @@ def _json_read(path: Path, maximum=8 * 1024 * 1024):
 
 def _json_write(path: Path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     with temporary.open("w", encoding="utf-8") as stream:
         json.dump(value, stream, ensure_ascii=False, indent=2)
         stream.flush()
@@ -167,7 +167,9 @@ def sanitize_report(analysis):
             key: _text(item.get(key), 300 if key == "quote" else 1600)
             for key in ("itemId", "assetId", "chunkId", "newsTitle", "sourceTitle", "anchor", "quote", "relationship", "nextStep")
         })
-    if not result["title"] or not result["items"]:
+    if analysis.get("kind") == "collection_notice" and not result["items"] and result["overview"]:
+        result["kind"] = "collection_notice"
+    if not result["title"] or (not result["items"] and "kind" not in result):
         raise WorkerError("incomplete_analysis")
     return result
 
@@ -207,6 +209,8 @@ class WebWorker:
         self.retry_at = 0.0
         self.backoff = 5
         self.schedule_state = None
+        self.schedule_running = False
+        self.next_once_check = 0.0
         self.schedule_read_after = 0.0
         self.schedule_retry_after = 0.0
 
@@ -225,30 +229,48 @@ class WebWorker:
             raise WorkerError("agent_files_missing")
         return {"ready": True, "transport": "outbound_https_polling", "pollSeconds": self.poll_seconds}
 
-    def _windows_daily_schedule(self, daily_time=None):
+    def _windows_daily_schedule(self, daily_time=None, mode=None, once_at=None, start_due=False):
         script = self.root / "daily-schedule.ps1"
         if os.name != "nt" or not script.is_file():
             raise WorkerError("windows_schedule_unavailable")
         powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         command = [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+        if start_due:
+            command.extend(["-StartDue", "-OnceAt", once_at])
         if daily_time is not None:
             if not isinstance(daily_time, str) or not _DAILY_TIME.fullmatch(daily_time):
                 raise WorkerError("invalid_schedule_time")
-            command.extend(["-DailyTime", daily_time])
+            if mode not in {"off", "once", "daily"}:
+                raise WorkerError("invalid_schedule_mode")
+            command.extend(["-DailyTime", daily_time, "-Mode", mode])
+            if mode == "once":
+                command.extend(["-OnceAt", once_at])
         try:
             result = subprocess.run(command, cwd=self.root, check=True, timeout=45, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
             actual = json.loads(result.stdout)
             hour = actual["time"]
-            next_run = datetime.fromisoformat(actual["nextRunTime"])
-            if not _DAILY_TIME.fullmatch(hour) or (daily_time is not None and hour != daily_time):
+            actual_mode = actual["mode"]
+            if actual_mode not in {"off", "once", "daily"} or actual["enabled"] is not (actual_mode != "off"):
                 raise ValueError()
-            if next_run.utcoffset() is None or next_run.utcoffset().total_seconds() != 28800 or next_run.strftime("%H:%M") != hour:
+            if not _DAILY_TIME.fullmatch(hour) or (daily_time is not None and (hour != daily_time or mode != actual_mode)):
+                raise ValueError()
+            for field in ("nextRunTime", "onceAt"):
+                if actual[field] is None:
+                    continue
+                instant = datetime.fromisoformat(actual[field])
+                if instant.utcoffset() is None or instant.utcoffset().total_seconds() != 28800 or instant.strftime("%H:%M") != hour:
+                    raise ValueError()
+                actual[field] = instant.isoformat()
+            if (actual_mode == "once") != bool(actual["onceAt"]) or (actual_mode == "off" and actual["nextRunTime"]) or (actual_mode == "daily" and not actual["nextRunTime"]):
+                raise ValueError()
+            if once_at is not None and datetime.fromisoformat(once_at) != datetime.fromisoformat(actual["onceAt"]):
                 raise ValueError()
         except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
             raise WorkerError("windows_schedule_unavailable") from None
-        return {"time": hour, "nextRunTime": next_run.isoformat()}
+        self.schedule_running = actual.get("running") is True
+        return {key:actual[key] for key in ("mode","time","enabled","onceAt","nextRunTime")}
 
     def _read_schedule(self):
         now = time.monotonic()
@@ -259,15 +281,15 @@ class WebWorker:
             observed = self._windows_daily_schedule()
             self._remember_schedule(revision, observed)
         except WorkerError:
-            self.schedule_state = {"revision": revision, "time": None, "nextRunTime": None, "error": "schedule_read_failed"}
+            self.schedule_state = {"revision": revision, "mode": None, "enabled": None, "time": None, "nextRunTime": None, "error": "schedule_read_failed"}
             self.schedule_read_after = now + 60
         return self.schedule_state
 
     def _remember_schedule(self, revision, observed):
         self.schedule_state = {"revision": revision, **observed}
-        next_run = datetime.fromisoformat(observed["nextRunTime"])
         # Re-read Windows after the task fires, or every five minutes if it was edited elsewhere.
-        seconds = (next_run - datetime.now(timezone.utc)).total_seconds()
+        next_run = observed.get("nextRunTime")
+        seconds = (datetime.fromisoformat(next_run) - datetime.now(timezone.utc)).total_seconds() if next_run else 300
         self.schedule_read_after = time.monotonic() + max(2, min(300, seconds + 1))
 
     def _apply_schedule(self, desired):
@@ -277,16 +299,34 @@ class WebWorker:
         if type(revision) is not int or not 1 <= revision <= 9007199254740991 or not isinstance(daily_time, str) or not _DAILY_TIME.fullmatch(daily_time):
             self._log("invalid_schedule_rejected")
             return
+        mode = desired.get("mode")
+        if mode is None:  # An older server cannot authorize time-based mail.
+            self._log("schedule_permission_update_required")
+            return
+        once_at = desired.get("onceAt")
+        try:
+            if mode not in {"off", "daily", "once"} or desired.get("enabled") is not (mode != "off"):
+                raise ValueError()
+            if mode == "once":
+                instant = datetime.fromisoformat(once_at)
+                if instant.utcoffset() is None or instant.astimezone(BEIJING).strftime("%H:%M") != daily_time:
+                    raise ValueError()
+            elif once_at is not None:
+                raise ValueError()
+        except (ValueError, TypeError):
+            self._log("invalid_schedule_rejected")
+            return
         previous = self.schedule_state or {}
         if revision < max(self.state.get("scheduleRevision", 0), previous.get("revision", 0)):
             return
         if revision == previous.get("revision"):
-            if not previous.get("error") and previous["time"] == daily_time:
+            if not previous.get("error") and previous["time"] == daily_time and previous.get("mode") == mode and (
+                mode != "once" or datetime.fromisoformat(previous["onceAt"]) == instant):
                 return
             if previous.get("error") == "schedule_apply_failed" and time.monotonic() < self.schedule_retry_after:
                 return
         try:
-            observed = self._windows_daily_schedule(daily_time)
+            observed = self._windows_daily_schedule(daily_time, mode, once_at)
             path = self.root / "schedule-daily.json"
             try:
                 record = _json_read(path)
@@ -294,13 +334,13 @@ class WebWorker:
                 record = {}
             if not isinstance(record, dict):
                 record = {}
-            record.update(taskName="TechNewsAgent-Daily", mode="Daily")
+            record.update(taskName="TechNewsAgent-Daily", revision=revision)
             record.update(observed, updatedAtUtc=utc_now())
             _json_write(path, record)
             self.state["scheduleRevision"] = revision
             self._save()
         except (WorkerError, OSError, ValueError):
-            self.schedule_state = {"revision": revision, "time": None, "nextRunTime": None, "error": "schedule_apply_failed"}
+            self.schedule_state = {"revision": revision, "mode": None, "enabled": None, "time": None, "nextRunTime": None, "error": "schedule_apply_failed"}
             self.schedule_retry_after = time.monotonic() + 120
             self._log("schedule_apply_failed")
             return
@@ -308,7 +348,7 @@ class WebWorker:
         self._log("schedule_confirmed")
 
     def _post(self, action, payload):
-        if action not in {"poll", "update", "publish"}:
+        if action not in {"poll", "update", "publish", "schedule-permission", "schedule-finish"}:
             raise WorkerError("invalid_action")
         if time.monotonic() < self.retry_at:
             raise BridgeUnavailable("bridge_backoff")
@@ -343,6 +383,47 @@ class WebWorker:
         self.backoff = 5
         self.retry_at = 0
         return result
+
+    def permitted_schedule(self, mode, revision, scheduled_for):
+        current = self._post("schedule-permission", {"workerId": self.config["workerId"]})
+        if (current.get("enabled") is not True or current.get("mode") != mode
+                or type(current.get("revision")) is not int or current["revision"] != revision
+                or current.get("time") != scheduled_for.astimezone(BEIJING).strftime("%H:%M")):
+            return False
+        if mode == "once":
+            return datetime.fromisoformat(current["onceAt"]) == scheduled_for
+        return mode == "daily" and current.get("onceAt") is None
+
+    def finish_once(self, revision, once_at):
+        if type(revision) is not int or revision < 1:
+            raise WorkerError("invalid_schedule_revision")
+        pending = self.folder / "finished-schedules" / f"{revision}.json"
+        payload = {"workerId": self.config["workerId"], "revision": revision, "onceAt": once_at}
+        if not pending.exists():
+            _json_write(pending, {"onceAt": once_at})
+        try:
+            result = self._post("schedule-finish", payload)
+        except WorkerError:
+            return  # Keep the acknowledgement across a disconnect or restart.
+        if not result.get("finished") and result.get("mode") == "once" and result.get("revision") == revision:
+            return
+        pending.unlink(missing_ok=True)
+
+    def start_missed_once(self):
+        plan = self.schedule_state or {}
+        if (plan.get("mode") != "once" or plan.get("error") or self.schedule_running
+                or time.monotonic() < self.next_once_check):
+            return
+        instant = datetime.fromisoformat(plan["onceAt"])
+        if instant > datetime.now(timezone.utc):
+            return
+        self.next_once_check = time.monotonic() + 60
+        if (self.folder / "finished-schedules" / f"{plan['revision']}.json").exists():
+            return
+        if self.permitted_schedule("once", plan["revision"], instant):
+            actual = self._windows_daily_schedule(once_at=plan["onceAt"], start_due=True)
+            self._remember_schedule(plan["revision"], actual)
+            self.schedule_read_after = 0
 
     def _deliver_update(self, record):
         payload_hash = hashlib.sha256(json.dumps(record["updatePayload"], sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -582,15 +663,22 @@ class WebWorker:
     def run_once(self):
         self.flush_updates()
         self.publish_daily_reports()
+        for pending in (self.folder / "finished-schedules").glob("*.json"):
+            self.finish_once(int(pending.stem), _json_read(pending)["onceAt"])
         worker_id = self.config["workerId"]
+        observed = self._read_schedule()
         try:
-            response = self._post("poll", {"workerId": worker_id, "scheduleState": self._read_schedule()})
+            response = self._post("poll", {"workerId": worker_id, "scheduleState": observed})
         except BridgeRejected as error:
             if error.status_code != 400:
                 raise
             # A previous website version rejects the schedule field before it claims a job.
             response = self._post("poll", {"workerId": worker_id})
         self._apply_schedule(response.get("desiredSchedule"))
+        try:
+            self.start_missed_once()
+        except WorkerError:
+            self._log("one_shot_waiting_for_confirmation")
         value = response.get("pollSeconds")
         if isinstance(value, int) and not isinstance(value, bool) and 5 <= value <= 300:
             self.poll_seconds = value

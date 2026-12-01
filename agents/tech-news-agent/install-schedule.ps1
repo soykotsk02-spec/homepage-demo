@@ -18,15 +18,20 @@ $taskPwsh=(Get-Command pwsh -ErrorAction Stop).Source
 $taskRunner=Join-Path $PSScriptRoot 'run-agent.ps1'
 if($Mode -eq 'Daily'){
  $taskName=$taskNames[0]
+ $installed=Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+ if($installed){
+  $schedule=(& (Join-Path $PSScriptRoot 'daily-schedule.ps1') | ConvertFrom-Json)
+  $action=New-ScheduledTaskAction -Execute $taskPwsh -Argument ('-NoProfile -ExecutionPolicy Bypass -File "'+$taskRunner+'" -Mode daily -Scheduled') -WorkingDirectory $PSScriptRoot
+  Set-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action | Out-Null
+  if(!$DailyTime){$DailyTime=$schedule.time}
+  if($schedule.mode -eq 'once' -and $DailyTime -ne $schedule.time){throw '请从站主工作台设置新的单次时间。'}
+  $options=@{DailyTime=$DailyTime;Mode=$schedule.mode}
+  if($schedule.onceAt){$options.OnceAt=$schedule.onceAt}
+  & (Join-Path $PSScriptRoot 'daily-schedule.ps1') @options
+  exit 0
+ }
  if(-not $DailyTime){
-  $installed=Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
-  if($installed){
-   $DailyTime=(& (Join-Path $PSScriptRoot 'daily-schedule.ps1') | ConvertFrom-Json).time
-  }else{
-   $saved=Join-Path $PSScriptRoot 'schedule-daily.json'
-   if(Test-Path -LiteralPath $saved){$DailyTime=(Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).time}
-   if(-not $DailyTime){$DailyTime=if($taskConfig.dailyTime){$taskConfig.dailyTime}else{'09:00'}}
-  }
+  $DailyTime=if($taskConfig.dailyTime){$taskConfig.dailyTime}else{'09:00'}
  }
  $first=(Get-Date).Date+[TimeSpan]::ParseExact($DailyTime,'hh\:mm',[CultureInfo]::InvariantCulture)
  if($first -le (Get-Date)){$first=$first.AddDays(1)}
@@ -45,11 +50,14 @@ if($Mode -eq 'Daily'){
 }
 $taskAction=New-ScheduledTaskAction -Execute $taskPwsh -Argument $taskArguments -WorkingDirectory $PSScriptRoot
 $taskPrincipal=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
-$taskSettings=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -MultipleInstances IgnoreNew
+$instances=if($Mode -eq 'Daily'){'Parallel'}else{'IgnoreNew'}
+$taskSettings=New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -MultipleInstances $instances
+if($Mode -eq 'Daily'){$taskSettings.Enabled=$false}
 $taskDefinition=New-ScheduledTask -Action $taskAction -Trigger $taskTrigger -Settings $taskSettings -Principal $taskPrincipal -Description $taskDescription
 Register-ScheduledTask -TaskName $taskName -InputObject $taskDefinition -Force | Out-Null
 $taskInfo=Get-ScheduledTaskInfo -TaskName $taskName
 $taskRecord=[ordered]@{taskName=$taskName;mode=$Mode;registeredAtUtc=[DateTime]::UtcNow.ToString('o');nextRunTime=$taskInfo.NextRunTime.ToString('o');triggerObserved=$false;requiresWindowsUserLoggedIn=$true;requiresCodexDesktopOpen=$false}
-if($Mode -eq 'Demo'){$taskRecord.demoId=$taskDemoId}else{$taskRecord.time=$DailyTime}
+if($Mode -eq 'Demo'){$taskRecord.demoId=$taskDemoId}else{$taskRecord.time=$DailyTime;$taskRecord.mode='off';$taskRecord.enabled=$false;$taskRecord.nextRunTime=$null;$taskRecord.onceAt=$null}
 $taskRecord | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot ('schedule-'+$Mode.ToLower()+'.json')) -Encoding utf8
-Write-Output ('已注册：'+$taskName+'；下次运行：'+$taskInfo.NextRunTime.ToString('yyyy-MM-dd HH:mm:ss'))
+if($Mode -eq 'Daily'){Write-Output '已注册，自动发送已关闭。可在站主工作台选择单次或每日。'}
+else{Write-Output ('已注册：'+$taskName+'；下次运行：'+$taskInfo.NextRunTime.ToString('yyyy-MM-dd HH:mm:ss'))}
