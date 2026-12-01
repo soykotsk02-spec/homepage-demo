@@ -443,7 +443,10 @@ export function createAgentService({ env = process.env, store, now = Date.now, m
       if (action === 'public-schedule') {
         const schedule = scheduleView((await backingStore.readSchedule()) ?? {});
         return response(200, { mode: schedule.appliedMode, enabled: schedule.appliedEnabled, time: schedule.appliedTime,
-          onceAt: schedule.appliedOnceAt, timezone: schedule.timezone });
+          onceAt: schedule.appliedOnceAt, timezone: schedule.timezone,
+          requested: { mode: schedule.mode, time: schedule.time, onceAt: schedule.onceAt },
+          status: schedule.status, revision: schedule.revision,
+          nextRunTime: schedule.status === 'applied' ? schedule.nextRunTime : null });
       }
       const ownerAction = ['login', 'logout', 'status', 'start', 'schedule'].includes(action);
       const publicAction = ['public-start', 'public-status'].includes(action);

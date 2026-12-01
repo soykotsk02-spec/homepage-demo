@@ -15,7 +15,7 @@
 - `index.html`：个人主页，首屏突出公开 Agent 体验与站主入口。
 - `agents.html`、`agents.js`、`agents.css`：中文响应式公开体验表单与站主控制台。
 - `api/agent.js`、`server/agent-service.mjs`：公开请求与状态查询、登录、持久任务队列和私有报告接口。
-- `schedule-countdown.js`：显示已登记单次或每日计划的北京时间倒计时，停用时显示「不发送」。
+- `schedule-countdown.js` 在工作台预览所选时刻。保存后，工作台和首页都显示目标倒计时并标明同步状态；电脑确认后，倒计时使用 Windows 登记的下次启动时间。
 - `scripts/build.mjs`：只将五个明确列出的前端文件复制到公开目录。
 - `tests/`：鉴权、任务状态、防重复执行和报告数据边界测试。
 

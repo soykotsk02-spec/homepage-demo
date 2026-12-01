@@ -142,7 +142,8 @@
   function schedulePolling() {
     stopPolling();
     if (state.authenticated && !document.hidden) {
-      state.timer = window.setTimeout(() => refreshStatus(), 15000);
+      const delay = state.schedule?.status === "pending" ? 5000 : 15000;
+      state.timer = window.setTimeout(() => refreshStatus(), delay);
     }
   }
 
@@ -400,6 +401,15 @@
     return mode === "daily" ? `每天自动发送 · ${time}` : "不发送";
   }
 
+  function updateCountdown() {
+    let detail = state.schedule;
+    if (detail && state.editingSchedule) {
+      detail = { ...detail, mode: selectedMode(), time: $("schedule-time").value, onceAt: null,
+        nextRunTime: null, status: state.savingSchedule ? "saving" : "draft" };
+    }
+    document.dispatchEvent(new CustomEvent("owner-schedule-updated", { detail }));
+  }
+
   function updateScheduleControls() {
     const input = $("schedule-time");
     const schedule = state.schedule;
@@ -408,6 +418,7 @@
     $("schedule-modes").disabled = !available;
     $("schedule-save").disabled = !available || !dailyTimePattern.test(input.value) || !state.editingSchedule;
     $("schedule-draft").hidden = !state.editingSchedule || state.savingSchedule;
+    $("schedule-feedback").hidden = state.editingSchedule;
     buttonFeedback("schedule-save", state.savingSchedule ? "正在保存…" : "保存设置", state.savingSchedule);
   }
 
@@ -416,12 +427,15 @@
       && dailyTimePattern.test(schedule.appliedTime) && scheduleModes.includes(schedule.mode)
       && scheduleModes.includes(schedule.appliedMode) && ["applied", "pending", "error"].includes(schedule.status) ? schedule : null;
     schedule = state.schedule;
+    if (state.editingSchedule && schedule && selectedMode() === schedule.mode && $("schedule-time").value === schedule.time) {
+      state.editingSchedule = false;
+    }
     if (!state.editingSchedule) {
       $("schedule-time").value = schedule?.time ?? "";
       $("schedule-mode-" + (schedule?.mode ?? "off")).checked = true;
     }
     $("schedule-label").textContent = schedule
-      ? `当前计划 · ${planLabel(schedule.appliedMode, schedule.appliedTime, schedule.appliedOnceAt)}` : "发送计划待同步";
+      ? `电脑登记 · ${planLabel(schedule.appliedMode, schedule.appliedTime, schedule.appliedOnceAt)}` : "发送计划待同步";
     let message = "";
     if (schedule?.status === "pending" || schedule?.status === "error") {
       const change = planLabel(schedule.mode, schedule.time, schedule.onceAt);
@@ -435,8 +449,8 @@
     const feedback = $("schedule-feedback");
     if (feedback.textContent !== message) feedback.textContent = message;
     feedback.dataset.tone = schedule?.status === "error" ? "warning" : "info";
-    document.dispatchEvent(new CustomEvent("owner-schedule-updated", { detail: schedule }));
     updateScheduleControls();
+    updateCountdown();
   }
 
   function applyStatus(data, previousSchedule) {
@@ -635,6 +649,7 @@
     state.editingSchedule = $("schedule-time").value !== state.schedule?.time || selectedMode() !== state.schedule?.mode;
     $("schedule-error").hidden = true;
     updateScheduleControls();
+    updateCountdown();
   }
   $("schedule-time").addEventListener("input", editSchedule);
   $("schedule-modes").addEventListener("change", () => {
@@ -654,12 +669,15 @@
     state.savingSchedule = true;
     $("schedule-error").hidden = true;
     updateScheduleControls();
+    updateCountdown();
     try {
       const { data } = await api("schedule", "POST", { mode, time, ifRevision });
       if (state.epoch !== epoch) return;
       if (data?.schedule?.time !== time || data.schedule.mode !== mode) throw new Error("invalid_schedule_response");
       state.editingSchedule = false;
       renderSchedule(data.schedule);
+      document.dispatchEvent(new Event("owner-schedule-saved"));
+      schedulePolling();
     } catch (error) {
       if (state.epoch !== epoch) return;
       if (error.status === 401) {
@@ -675,6 +693,7 @@
       if (state.epoch === epoch) {
         state.savingSchedule = false;
         updateScheduleControls();
+        updateCountdown();
         if (!state.editingSchedule && !$("schedule-error").hidden) void refreshStatus();
       }
     }
@@ -690,6 +709,12 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopPolling();
     else if (state.authenticated) refreshStatus();
+  });
+  window.addEventListener("focus", () => {
+    if (state.authenticated && !document.hidden) void refreshStatus();
+  });
+  window.addEventListener("pageshow", event => {
+    if (event.persisted && state.authenticated) void refreshStatus();
   });
   window.addEventListener("pagehide", stopPolling);
   refreshStatus();

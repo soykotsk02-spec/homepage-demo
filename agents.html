@@ -95,7 +95,7 @@
             <div class="banner-top"><span class="banner-label">01 / 每日科技简报</span><span class="banner-symbol" aria-hidden="true">✳</span></div>
             <h2>新闻有来处，<br>学习有下一步。</h2>
             <p>从公开新闻与本地资料中，整理值得关注的联系。</p>
-            <div class="schedule-line"><span class="schedule-icon" aria-hidden="true">◷</span><span id="schedule-label">每日计划待同步</span><span class="schedule-location">电脑执行</span></div>
+            <div class="schedule-line"><span class="schedule-icon" aria-hidden="true">◷</span><span id="schedule-label">发送计划待同步</span><span class="schedule-location">电脑执行</span></div>
             <div class="agent-countdown" data-agent-countdown="owner"><p>自动发送计划</p><strong data-countdown-value>待同步</strong><p data-countdown-next>正在读取发送计划</p></div>
             <form id="schedule-form" class="schedule-form">
               <fieldset id="schedule-modes" class="schedule-modes" disabled>
@@ -109,8 +109,8 @@
                 <input id="schedule-time" name="time" type="time" step="60" required disabled aria-describedby="schedule-help">
                 <button id="schedule-save" class="button" type="submit" disabled><span class="button-spinner" aria-hidden="true"></span><span data-button-label>保存设置</span></button>
               </div>
-              <p id="schedule-help">每次到点都会重新抓取新闻并发送简报。选择「不发送」会立即提交停止请求。</p>
-              <p id="schedule-draft" role="status" hidden>设置尚未保存。</p>
+              <p id="schedule-help">选择发送方式和北京时间后，点「保存设置」启用计划。选择「不发送」会立即提交停止请求。</p>
+              <p id="schedule-draft" role="status" hidden>当前是预览，点「保存设置」应用更改。</p>
               <p id="schedule-feedback" role="status" aria-live="polite"></p>
               <p id="schedule-error" role="alert" hidden></p>
             </form>
