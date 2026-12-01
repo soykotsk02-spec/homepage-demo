@@ -7,6 +7,7 @@
     worker: null, activeJob: null, history: [], timer: null, epoch: 0,
     reportSignature: null, pendingJobId: null, pendingAccepted: false,
     retryRequest: null, connectionIssue: false, startingMode: null, pendingMode: null,
+    schedule: null, editingSchedule: false, editRevision: null, savingSchedule: false,
   };
   const finalStatuses = new Set(["completed", "complete", "succeeded", "success", "sent", "preview_ready", "failed", "error", "cancelled", "canceled", "uncertain"]);
   const successStatuses = new Set(["completed", "complete", "succeeded", "success", "sent", "preview_ready"]);
@@ -146,6 +147,10 @@
   }
 
   function clearPrivateContent() {
+    state.editingSchedule = false;
+    state.savingSchedule = false;
+    $("schedule-error").hidden = true;
+    renderSchedule(null);
     state.worker = null;
     state.activeJob = null;
     state.history = [];
@@ -220,6 +225,7 @@
   }
 
   function updateControls() {
+    updateScheduleControls();
     const online = state.worker && state.worker.online === true;
     const enabled = state.authenticated && state.healthy && online && !isBusy();
     $("preview-button").disabled = !enabled || Boolean(state.retryRequest && state.retryRequest.mode !== "preview");
@@ -381,7 +387,40 @@
     $("history-empty").hidden = $("history-list").childElementCount > 0;
   }
 
-  function applyStatus(data) {
+  const dailyTimePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+  function updateScheduleControls() {
+    const input = $("schedule-time");
+    const schedule = state.schedule;
+    const available = state.authenticated && state.healthy && !!schedule && !state.savingSchedule;
+    input.disabled = !available;
+    $("schedule-save").disabled = !available || !dailyTimePattern.test(input.value) || input.value === schedule.time;
+    buttonFeedback("schedule-save", state.savingSchedule ? "正在保存…" : "保存时间", state.savingSchedule);
+  }
+
+  function renderSchedule(schedule) {
+    state.schedule = schedule?.timezone === "Asia/Shanghai" && dailyTimePattern.test(schedule.time)
+      && dailyTimePattern.test(schedule.appliedTime) && ["applied", "pending", "error"].includes(schedule.status) ? schedule : null;
+    schedule = state.schedule;
+    if (!state.editingSchedule) $("schedule-time").value = schedule?.time ?? "";
+    $("schedule-label").textContent = schedule ? `现行计划 · 每日 ${schedule.appliedTime}` : "每日计划待同步";
+    let message = "";
+    if (schedule?.status === "pending") {
+      message = `已保存 ${schedule.time}，等待${state.worker?.online ? "电脑更新定时任务" : "电脑上线后更新定时任务"}。`;
+    } else if (schedule?.status === "error") {
+      message = schedule.error === "schedule_read_failed" ? "电脑暂时无法核对定时任务，将自动重试。"
+        : `${schedule.time} 同步失败，电脑将自动重试。`;
+    } else if (schedule?.status === "applied" && schedule.nextRunTime) {
+      message = `电脑已同步每日 ${schedule.appliedTime} 的计划。`;
+    }
+    const feedback = $("schedule-feedback");
+    if (feedback.textContent !== message) feedback.textContent = message;
+    feedback.dataset.tone = schedule?.status === "error" ? "warning" : "info";
+    document.dispatchEvent(new CustomEvent("owner-schedule-updated", { detail: schedule }));
+    updateScheduleControls();
+  }
+
+  function applyStatus(data, previousSchedule) {
     if (!data || typeof data !== "object" || !data.worker || typeof data.worker !== "object") throw new Error("Invalid status response");
     state.authenticated = true;
     state.healthy = true;
@@ -408,10 +447,7 @@
     $("session-panel").hidden = true;
     $("dashboard").hidden = false;
     $("logout-button").hidden = false;
-    const schedule = data.schedule;
-    $("schedule-label").textContent = schedule && schedule.time
-      ? `每日 ${text(schedule.time)} · ${schedule.timezone === "Asia/Shanghai" ? "北京时间" : text(schedule.timezone, "时区待同步")}`
-      : "每日计划尚未同步";
+    if (!state.savingSchedule && state.schedule === previousSchedule) renderSchedule(data.schedule);
     renderWorker(state.worker);
     renderProgress(state.activeJob, state.worker);
     renderReport(data.latestReport || null);
@@ -432,10 +468,11 @@
       ? "正在连接网站服务并读取电脑最近的连接消息。检查不会启动任务或发送邮件。"
       : "正在连接网站服务。登录后才能检查电脑在线状态；本次不会启动任务或发送邮件。", "checking", true);
     const epoch = state.epoch;
+    const previousSchedule = state.schedule;
     try {
       const { data } = await api("status");
       if (epoch !== state.epoch) return;
-      applyStatus(data);
+      applyStatus(data, previousSchedule);
       connectionFeedback(false, data.worker.online
         ? "网站服务已连接 · 电脑在线。已读取电脑的最新运行状态，可以提交任务或查看进度。"
         : "网站服务已连接 · 电脑离线。近期没有收到电脑的连接消息，请保持电脑开机、联网并运行连接程序。", data.worker.online ? "success" : "warning", announce || state.connectionIssue);
@@ -574,6 +611,45 @@
     } finally { $("logout-button").disabled = false; }
   });
 
+  $("schedule-time").addEventListener("input", () => {
+    if (!state.editingSchedule) state.editRevision = state.schedule?.revision;
+    state.editingSchedule = $("schedule-time").value !== state.schedule?.time;
+    $("schedule-error").hidden = true;
+    updateScheduleControls();
+  });
+  $("schedule-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const time = $("schedule-time").value;
+    if ($("schedule-save").disabled || !dailyTimePattern.test(time)) return;
+    const epoch = state.epoch;
+    state.savingSchedule = true;
+    $("schedule-error").hidden = true;
+    updateScheduleControls();
+    try {
+      const { data } = await api("schedule", "POST", { time, ifRevision: state.editRevision ?? state.schedule.revision });
+      if (state.epoch !== epoch) return;
+      if (data?.schedule?.time !== time) throw new Error("invalid_schedule_response");
+      state.editingSchedule = false;
+      renderSchedule(data.schedule);
+    } catch (error) {
+      if (state.epoch !== epoch) return;
+      if (error.status === 401) {
+        showSession("login", "登录已过期，请重新登录后设置时间。");
+        return;
+      }
+      if (error.status === 409) state.editingSchedule = false;
+      $("schedule-error").textContent = error.status === 409 ? "计划已在其他页面修改，请核对最新时间后再设置。"
+        : error.status === 400 ? "请输入有效的小时和分钟。"
+        : "保存结果待确认，请检查连接后核对计划。";
+      $("schedule-error").hidden = false;
+    } finally {
+      if (state.epoch === epoch) {
+        state.savingSchedule = false;
+        updateScheduleControls();
+        if (!state.editingSchedule && !$("schedule-error").hidden) void refreshStatus();
+      }
+    }
+  });
   $("preview-button").addEventListener("click", () => startJob("preview"));
   $("send-button").addEventListener("click", () => startJob("send"));
   $("refresh-button").addEventListener("click", () => refreshStatus(true));

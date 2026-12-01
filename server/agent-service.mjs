@@ -276,10 +276,44 @@ function expireQueue(state, now) {
   state.requests = Object.fromEntries([...entries.filter(([key]) => key.startsWith('public:')), ...entries.filter(([key]) => !key.startsWith('public:')).slice(0, 200)]);
 }
 function workerOnline(worker, now) { return worker.lastSeenAt !== null && now - Date.parse(worker.lastSeenAt) >= 0 && now - Date.parse(worker.lastSeenAt) <= ONLINE_MS; }
+const DAILY_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+function clockTime(value) {
+  if (typeof value !== 'string' || value.length !== 5 || !DAILY_TIME.test(value)) problem(400, 'invalid_schedule_time');
+  return value;
+}
+function scheduleView(saved = {}) {
+  const appliedTime = saved.appliedTime ?? '09:00';
+  const time = saved.time ?? appliedTime;
+  const revision = saved.revision ?? 0;
+  const synchronized = (saved.appliedRevision ?? 0) === revision && appliedTime === time;
+  return { time, appliedTime, revision, status: saved.error ? 'error' : synchronized ? 'applied' : 'pending',
+    error: saved.error ?? null, nextRunTime: saved.nextRunTime ?? null, timezone: 'Asia/Shanghai', execution: 'local' };
+}
+function reportedSchedule(input) {
+  const data = object(input);
+  onlyKeys(data, ['revision', 'time', 'nextRunTime', 'error']);
+  if (!Number.isSafeInteger(data.revision) || data.revision < 0) problem(400, 'invalid_schedule_state');
+  if (data.error != null && !['schedule_apply_failed', 'schedule_read_failed'].includes(data.error)) problem(400, 'invalid_schedule_state');
+  if (data.error && data.time === null && data.nextRunTime === null) return { ...data };
+  return { revision: data.revision, time: clockTime(data.time), nextRunTime: iso(data.nextRunTime, 'invalid_schedule_state'), error: data.error ?? null };
+}
+function updateScheduleFromWorker(state, report) {
+  const saved = state.dailySchedule ??= {};
+  const revision = saved.revision ?? 0;
+  // An acknowledgement can cross a newer owner edit. Keep its observed clock
+  // for the public countdown, but only the current revision can finish the edit.
+  if (report.revision > revision || report.revision < (saved.appliedRevision ?? 0)) return;
+  if (report.time !== null) {
+    saved.appliedTime = report.time;
+    saved.nextRunTime = report.nextRunTime;
+    if (!report.error) saved.appliedRevision = report.revision;
+  }
+  if (report.revision === revision) saved.error = report.error ?? null;
+}
 function viewState(state, now) {
   return { worker: { ...state.worker, online: workerOnline(state.worker, now) },
     activeJob: dashboardJob(state.activeJob), history: state.history.map(dashboardJob), latestReport: state.latestReport,
-    schedule: { time: '09:00', timezone: 'Asia/Shanghai', execution: 'local' } };
+    schedule: scheduleView(state.dailySchedule) };
 }
 function touchWorker(state, now) { state.worker.lastSeenAt = new Date(now).toISOString(); }
 function saveReport(state, report, mailSent, completedAt) {
@@ -315,6 +349,11 @@ export class RedisStore {
     } catch { throw new Error('storage_unavailable'); }
     return result.result;
   }
+  async readSchedule() {
+    // Public countdown reads never modify or return the private dashboard.
+    const raw = await this.command(['GET', this.key]);
+    return raw === null ? null : JSON.parse(raw).dailySchedule ?? null;
+  }
   async transact(transform) {
     for (let attempt = 0; attempt < 12; attempt++) {
       const raw = await this.command(['GET', this.key]);
@@ -346,9 +385,14 @@ export function createAgentService({ env = process.env, store, now = Date.now, m
       const method = String(request.method ?? 'GET').toUpperCase();
       let action;
       try { action = new URL(request.url, config.origin).searchParams.get('action'); } catch { problem(400, 'invalid_request'); }
-      if (!['login', 'logout', 'status', 'start', 'public-start', 'public-status', 'poll', 'update', 'publish'].includes(action)) problem(404, 'not_found');
-      if (method !== (action === 'status' ? 'GET' : 'POST')) return response(405, { error: 'method_not_allowed' }, { Allow: action === 'status' ? 'GET' : 'POST' });
-      const ownerAction = ['login', 'logout', 'status', 'start'].includes(action);
+      if (!['login', 'logout', 'status', 'start', 'schedule', 'public-schedule', 'public-start', 'public-status', 'poll', 'update', 'publish'].includes(action)) problem(404, 'not_found');
+      const allowedMethod = ['status', 'public-schedule'].includes(action) ? 'GET' : 'POST';
+      if (method !== allowedMethod) return response(405, { error: 'method_not_allowed' }, { Allow: allowedMethod });
+      if (action === 'public-schedule') {
+        const schedule = scheduleView((await backingStore.readSchedule()) ?? {});
+        return response(200, { time: schedule.appliedTime, timezone: schedule.timezone });
+      }
+      const ownerAction = ['login', 'logout', 'status', 'start', 'schedule'].includes(action);
       const publicAction = ['public-start', 'public-status'].includes(action);
       if ((ownerAction || publicAction) && method === 'POST' && getHeader(request.headers, 'origin') !== config.origin) problem(403, 'origin_mismatch');
       // A cross-site GET is also rejected when it carries an explicit Origin.
@@ -382,6 +426,22 @@ export function createAgentService({ env = process.env, store, now = Date.now, m
       }
       if (action === 'status') {
         return response(200, await backingStore.transact(state => { expireQueue(state, currentTime); return viewState(state, currentTime); }));
+      }
+      if (action === 'schedule') {
+        onlyKeys(body, ['time', 'ifRevision']);
+        const time = clockTime(body.time);
+        if (body.ifRevision !== undefined && (!Number.isSafeInteger(body.ifRevision) || body.ifRevision < 0)) problem(400, 'invalid_schedule_state');
+        const schedule = await backingStore.transact(state => {
+          const saved = state.dailySchedule ??= {};
+          if (body.ifRevision !== undefined && body.ifRevision !== (saved.revision ?? 0)) problem(409, 'schedule_conflict');
+          if (saved.time !== time) {
+            saved.revision = (saved.revision ?? 0) + 1;
+            saved.time = time;
+            saved.error = null;
+          }
+          return scheduleView(saved);
+        });
+        return response(200, { schedule });
       }
       if (publicAction) {
         onlyKeys(body, action === 'public-start' ? ['requestId', 'email', 'itemCount', 'keywords'] : ['requestId']);
@@ -441,16 +501,21 @@ export function createAgentService({ env = process.env, store, now = Date.now, m
       }
       if (!equalSecret(body.workerId, config.workerId)) problem(403, 'worker_mismatch');
       if (action === 'poll') {
-        onlyKeys(body, ['workerId']);
+        onlyKeys(body, ['workerId', 'scheduleState']);
+        const observed = body.scheduleState === undefined ? null : reportedSchedule(body.scheduleState);
         const result = await backingStore.transact(state => {
           expireQueue(state, currentTime); touchWorker(state, currentTime);
+          if (observed) updateScheduleFromWorker(state, observed);
+          const saved = state.dailySchedule;
+          const needsSync = observed && saved?.time && (observed.revision !== saved.revision || observed.time !== saved.time || observed.error);
           if (state.activeJob?.status === 'queued') {
             state.activeJob.status = 'running'; state.activeJob.phase = 'collect'; state.activeJob.updatedAt = new Date(currentTime).toISOString();
           }
           const job = state.activeJob;
           state.worker.activeJobId = job?.id ?? null; state.worker.phase = job?.phase ?? 'idle';
           // Public delivery adds a validated recipient and literal filter preferences.
-          return { job: job ? { id: job.id, mode: job.mode, ...(job.mode === 'public-send' ? { recipient: job.recipient, ...jobPreferences(job) } : {}) } : null, pollSeconds: 30 };
+          return { job: job ? { id: job.id, mode: job.mode, ...(job.mode === 'public-send' ? { recipient: job.recipient, ...jobPreferences(job) } : {}) } : null, pollSeconds: 30,
+            ...(needsSync ? { desiredSchedule: { revision: saved.revision, time: saved.time } } : {}) };
         });
         return response(200, result);
       }

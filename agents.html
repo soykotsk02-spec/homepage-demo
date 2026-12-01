@@ -8,8 +8,8 @@
   <meta name="theme-color" content="#f7f6f2">
   <title>科技简报 Agent · 公开体验与个人工作台</title>
   <link rel="stylesheet" href="/agents.css">
-  <script src="/agents.js" defer></script>
   <script src="/schedule-countdown.js" defer></script>
+  <script src="/agents.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">跳到主要内容</a>
@@ -96,7 +96,17 @@
             <h2>新闻有来处，<br>学习有下一步。</h2>
             <p>从公开新闻与本地资料中，整理值得关注的联系。</p>
             <div class="schedule-line"><span class="schedule-icon" aria-hidden="true">◷</span><span id="schedule-label">每日计划待同步</span><span class="schedule-location">电脑执行</span></div>
-            <div class="agent-countdown" data-agent-countdown><p>距下次自动运行</p><strong data-countdown-value>正在计算…</strong><p data-countdown-next>每天09:00 · 北京时间</p><p>完成简报后自动发送</p></div>
+            <div class="agent-countdown" data-agent-countdown="owner"><p>距下次自动运行</p><strong data-countdown-value>待同步</strong><p data-countdown-next>正在读取每日计划</p></div>
+            <form id="schedule-form" class="schedule-form">
+              <label for="schedule-time">每日简报启动时间（北京时间）</label>
+              <div class="schedule-fields">
+                <input id="schedule-time" name="time" type="time" step="60" required disabled aria-describedby="schedule-help">
+                <button id="schedule-save" class="button" type="submit" disabled><span class="button-spinner" aria-hidden="true"></span><span data-button-label>保存时间</span></button>
+              </div>
+              <p id="schedule-help">电脑每天到点开始整理新闻，简报生成后自动发到邮箱。</p>
+              <p id="schedule-feedback" role="status" aria-live="polite"></p>
+              <p id="schedule-error" role="alert" hidden></p>
+            </form>
           </div>
           <aside class="connection-card panel">
             <div class="section-kicker">执行设备</div>

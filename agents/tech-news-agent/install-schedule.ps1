@@ -1,4 +1,5 @@
-param([ValidateSet('Daily','Demo','Remove')][string]$Mode='Daily',[int]$DelayMinutes=3)
+param([ValidateSet('Daily','Demo','Remove')][string]$Mode='Daily',[int]$DelayMinutes=3,
+ [ValidatePattern('\A(?:[01][0-9]|2[0-3]):[0-5][0-9]\z')][string]$DailyTime)
 $ErrorActionPreference='Stop'
 $taskConfig=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'config.json') -Raw | ConvertFrom-Json
 $taskNames=@('TechNewsAgent-Daily','TechNewsAgent-Demo')
@@ -17,9 +18,21 @@ $taskPwsh=(Get-Command pwsh -ErrorAction Stop).Source
 $taskRunner=Join-Path $PSScriptRoot 'run-agent.ps1'
 if($Mode -eq 'Daily'){
  $taskName=$taskNames[0]
- $taskTrigger=New-ScheduledTaskTrigger -Daily -At '09:00'
+ if(-not $DailyTime){
+  $installed=Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+  if($installed){
+   $DailyTime=(& (Join-Path $PSScriptRoot 'daily-schedule.ps1') | ConvertFrom-Json).time
+  }else{
+   $saved=Join-Path $PSScriptRoot 'schedule-daily.json'
+   if(Test-Path -LiteralPath $saved){$DailyTime=(Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).time}
+   if(-not $DailyTime){$DailyTime=if($taskConfig.dailyTime){$taskConfig.dailyTime}else{'09:00'}}
+  }
+ }
+ $first=(Get-Date).Date+[TimeSpan]::ParseExact($DailyTime,'hh\:mm',[CultureInfo]::InvariantCulture)
+ if($first -le (Get-Date)){$first=$first.AddDays(1)}
+ $taskTrigger=New-ScheduledTaskTrigger -Daily -At $first
  $taskArguments='-NoProfile -ExecutionPolicy Bypass -File "'+$taskRunner+'" -Mode daily -Scheduled'
- $taskDescription='每天北京时间09:00运行独立科技新闻agent，使用本地资料地图，真实采集、模型分析、排版及发信。'
+ $taskDescription='每天按已设置的北京时间运行独立科技新闻agent，使用本地资料地图，真实采集、模型分析、排版及发信。'
 }else{
  $taskName=$taskNames[1]
  $taskExisting=Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
@@ -37,6 +50,6 @@ $taskDefinition=New-ScheduledTask -Action $taskAction -Trigger $taskTrigger -Set
 Register-ScheduledTask -TaskName $taskName -InputObject $taskDefinition -Force | Out-Null
 $taskInfo=Get-ScheduledTaskInfo -TaskName $taskName
 $taskRecord=[ordered]@{taskName=$taskName;mode=$Mode;registeredAtUtc=[DateTime]::UtcNow.ToString('o');nextRunTime=$taskInfo.NextRunTime.ToString('o');triggerObserved=$false;requiresWindowsUserLoggedIn=$true;requiresCodexDesktopOpen=$false}
-if($Mode -eq 'Demo'){$taskRecord.demoId=$taskDemoId}
+if($Mode -eq 'Demo'){$taskRecord.demoId=$taskDemoId}else{$taskRecord.time=$DailyTime}
 $taskRecord | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot ('schedule-'+$Mode.ToLower()+'.json')) -Encoding utf8
 Write-Output ('已注册：'+$taskName+'；下次运行：'+$taskInfo.NextRunTime.ToString('yyyy-MM-dd HH:mm:ss'))

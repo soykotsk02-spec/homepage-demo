@@ -56,7 +56,7 @@ Copy-Item web-worker-config.example.json web-worker-config.json
 # 明确执行一次真实发信；同一演示编号用于防重复
 ./run-agent.ps1 -Mode demo -DemoId first-demo
 
-# 安装每天北京时间 09:00 的 Windows 任务
+# 安装每日 Windows 任务（初始时间 09:00，可在站主工作台修改）
 ./install-schedule.ps1 -Mode Daily
 
 # 安排一次三分钟后的演示任务
@@ -80,7 +80,7 @@ Copy-Item web-worker-config.example.json web-worker-config.json
 
 worker 接受 UUID 任务编号和固定模式。管理员的 `preview` / `send` 使用本机原有收件配置和研究资料，网页不能覆盖私人模式的收件人。公开访客的 `public-send` 额外接受一个经过严格校验的邮箱，只运行 `--public-only --recipient` 对应的公开新闻流程。worker 不接受网页传来的文件路径、任意命令或自由提示词。
 
-公开流程不读取 `profile-context.json` 或 `local-sources.json`，不调用本地资料读取器，不复用私人分析，也不改写 `config.json` 或“最新简报.html”。它重新抓取公开 RSS，以一般科技读者为对象独立分析，并保存独立的 `public-analysis.json`；结果不会同步成私人日常报告。访客邮箱只在这一次调用的内存配置中替换，公开发送的防重复键与原有每日任务分开。每天 09:00 的私人任务仍使用原有收件人。
+公开流程不读取 `profile-context.json` 或 `local-sources.json`，不调用本地资料读取器，不复用私人分析，也不改写 `config.json` 或“最新简报.html”。它重新抓取公开 RSS，以一般科技读者为对象独立分析，并保存独立的 `public-analysis.json`；结果不会同步成私人日常报告。访客邮箱只在这一次调用的内存配置中替换，公开发送的防重复键与原有每日任务分开。按站主所选时间运行的私人任务使用电脑端配置的收件人。
 
 任务执行期间持续回传状态，结束后回传字段白名单内的报告。私人报告保留研究标题和短引文，但省略完整本地路径、邮箱、凭据和原始资料上下文，只能由已登录管理员读取。公开接口只提供访客任务状态，不返回私人报告；公开运行不会进入读取本地资料阶段。网站后端还需提供访问频率控制和 worker 认证。
 

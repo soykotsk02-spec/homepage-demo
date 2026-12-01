@@ -23,6 +23,7 @@ from analyzer import AnalysisError
 ROOT = Path(__file__).resolve().parent
 JOB_TIMEOUT_SECONDS = 1800
 HEARTBEAT_SECONDS = 25
+_DAILY_TIME = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 EXAMPLE_CONFIG = {
     "baseUrl": "https://homepage-demo1111.vercel.app/api/agent",
     "workerId": "home-pc",
@@ -205,6 +206,9 @@ class WebWorker:
         self.state.setdefault("publishRejected", {})
         self.retry_at = 0.0
         self.backoff = 5
+        self.schedule_state = None
+        self.schedule_read_after = 0.0
+        self.schedule_retry_after = 0.0
 
     def _save(self):
         _json_write(self.state_path, self.state)
@@ -220,6 +224,88 @@ class WebWorker:
         if not (self.root / "agent.py").is_file() or not (self.root / "config.json").is_file():
             raise WorkerError("agent_files_missing")
         return {"ready": True, "transport": "outbound_https_polling", "pollSeconds": self.poll_seconds}
+
+    def _windows_daily_schedule(self, daily_time=None):
+        script = self.root / "daily-schedule.ps1"
+        if os.name != "nt" or not script.is_file():
+            raise WorkerError("windows_schedule_unavailable")
+        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        command = [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+        if daily_time is not None:
+            if not isinstance(daily_time, str) or not _DAILY_TIME.fullmatch(daily_time):
+                raise WorkerError("invalid_schedule_time")
+            command.extend(["-DailyTime", daily_time])
+        try:
+            result = subprocess.run(command, cwd=self.root, check=True, timeout=45, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            actual = json.loads(result.stdout)
+            hour = actual["time"]
+            next_run = datetime.fromisoformat(actual["nextRunTime"])
+            if not _DAILY_TIME.fullmatch(hour) or (daily_time is not None and hour != daily_time):
+                raise ValueError()
+            if next_run.utcoffset() is None or next_run.utcoffset().total_seconds() != 28800 or next_run.strftime("%H:%M") != hour:
+                raise ValueError()
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+            raise WorkerError("windows_schedule_unavailable") from None
+        return {"time": hour, "nextRunTime": next_run.isoformat()}
+
+    def _read_schedule(self):
+        now = time.monotonic()
+        if self.schedule_state and (self.schedule_state.get("error") == "schedule_apply_failed" or now < self.schedule_read_after):
+            return self.schedule_state
+        revision = self.state.get("scheduleRevision", 0)
+        try:
+            observed = self._windows_daily_schedule()
+            self._remember_schedule(revision, observed)
+        except WorkerError:
+            self.schedule_state = {"revision": revision, "time": None, "nextRunTime": None, "error": "schedule_read_failed"}
+            self.schedule_read_after = now + 60
+        return self.schedule_state
+
+    def _remember_schedule(self, revision, observed):
+        self.schedule_state = {"revision": revision, **observed}
+        next_run = datetime.fromisoformat(observed["nextRunTime"])
+        # Re-read Windows after the task fires, or every five minutes if it was edited elsewhere.
+        seconds = (next_run - datetime.now(timezone.utc)).total_seconds()
+        self.schedule_read_after = time.monotonic() + max(2, min(300, seconds + 1))
+
+    def _apply_schedule(self, desired):
+        if not isinstance(desired, dict):
+            return
+        revision, daily_time = desired.get("revision"), desired.get("time")
+        if type(revision) is not int or not 1 <= revision <= 9007199254740991 or not isinstance(daily_time, str) or not _DAILY_TIME.fullmatch(daily_time):
+            self._log("invalid_schedule_rejected")
+            return
+        previous = self.schedule_state or {}
+        if revision < max(self.state.get("scheduleRevision", 0), previous.get("revision", 0)):
+            return
+        if revision == previous.get("revision"):
+            if not previous.get("error") and previous["time"] == daily_time:
+                return
+            if previous.get("error") == "schedule_apply_failed" and time.monotonic() < self.schedule_retry_after:
+                return
+        try:
+            observed = self._windows_daily_schedule(daily_time)
+            path = self.root / "schedule-daily.json"
+            try:
+                record = _json_read(path)
+            except (OSError, ValueError):
+                record = {}
+            if not isinstance(record, dict):
+                record = {}
+            record.update(taskName="TechNewsAgent-Daily", mode="Daily")
+            record.update(observed, updatedAtUtc=utc_now())
+            _json_write(path, record)
+            self.state["scheduleRevision"] = revision
+            self._save()
+        except (WorkerError, OSError, ValueError):
+            self.schedule_state = {"revision": revision, "time": None, "nextRunTime": None, "error": "schedule_apply_failed"}
+            self.schedule_retry_after = time.monotonic() + 120
+            self._log("schedule_apply_failed")
+            return
+        self._remember_schedule(revision, observed)
+        self._log("schedule_confirmed")
 
     def _post(self, action, payload):
         if action not in {"poll", "update", "publish"}:
@@ -496,7 +582,15 @@ class WebWorker:
     def run_once(self):
         self.flush_updates()
         self.publish_daily_reports()
-        response = self._post("poll", {"workerId": self.config["workerId"]})
+        worker_id = self.config["workerId"]
+        try:
+            response = self._post("poll", {"workerId": worker_id, "scheduleState": self._read_schedule()})
+        except BridgeRejected as error:
+            if error.status_code != 400:
+                raise
+            # A previous website version rejects the schedule field before it claims a job.
+            response = self._post("poll", {"workerId": worker_id})
+        self._apply_schedule(response.get("desiredSchedule"))
         value = response.get("pollSeconds")
         if isinstance(value, int) and not isinstance(value, bool) and 5 <= value <= 300:
             self.poll_seconds = value

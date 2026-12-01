@@ -11,9 +11,9 @@ function mount(time, count = 2) {
   const intervals = new Map();
   const listeners = {};
   const cards = Array.from({ length: count }, () => {
-    const value = { textContent: '', setAttribute(name, text) { this[name] = text; } };
+    const value = { textContent: '', setAttribute(name, text) { this[name] = text; }, removeAttribute(name) { delete this[name]; } };
     const planned = { textContent: '' };
-    return { value, planned, querySelector: key => key === '[data-countdown-value]' ? value : planned };
+    return { dataset: { agentCountdown: 'owner' }, value, planned, querySelector: key => key === '[data-countdown-value]' ? value : planned };
   });
   const document = { hidden: false, querySelectorAll: () => cards,
     addEventListener(name, callback) { listeners[name] = callback; } };
@@ -23,12 +23,14 @@ function mount(time, count = 2) {
   class Clock extends Date { static now() { return now; } }
   vm.runInNewContext(source, { document, window, Date: Clock, Intl });
   return { cards, intervals, document, listeners,
+    schedule(appliedTime, nextRunTime) { listeners['owner-schedule-updated']({ detail: { appliedTime, nextRunTime } }); },
     time(value) { now = Date.parse(value); },
     tick() { for (const callback of intervals.values()) callback(); } };
 }
 
 test('targets 09:00 Beijing across the UTC date boundary', () => {
   const ui = mount('2026-09-26T23:30:00+08:00');
+  ui.schedule('09:00');
   assert.equal(ui.cards[0].value.textContent, '09:30:00');
   assert.match(ui.cards[0].planned.textContent, /9月27日.*09:00.*北京时间/);
   assert.equal(ui.cards[1].value.textContent, ui.cards[0].value.textContent);
@@ -36,6 +38,7 @@ test('targets 09:00 Beijing across the UTC date boundary', () => {
 
 test('at 09:00 advances to the following day without claiming delivery', () => {
   const ui = mount('2026-09-30T08:59:59+08:00');
+  ui.schedule('09:00');
   assert.equal(ui.cards[0].value.textContent, '00:00:01');
   ui.time('2026-09-30T09:00:00+08:00');
   ui.tick();
@@ -45,6 +48,7 @@ test('at 09:00 advances to the following day without claiming delivery', () => {
 
 test('tab resume recomputes elapsed days and does not duplicate timers', () => {
   const ui = mount('2026-09-27T08:00:00+08:00');
+  ui.schedule('09:00');
   ui.document.hidden = true;
   ui.listeners.visibilitychange();
   assert.equal(ui.intervals.size, 0);
@@ -61,4 +65,14 @@ test('tab resume recomputes elapsed days and does not duplicate timers', () => {
 
 test('pages without a schedule do not start a timer', () => {
   assert.equal(mount('2026-09-27T08:00:00+08:00', 0).intervals.size, 0);
+});
+
+test('uses the confirmed custom time across midnight, and clears the clock on sign-out', () => {
+  const ui = mount('2026-12-01T23:59:00+08:00', 1);
+  assert.equal(ui.cards[0].value.textContent, '待同步');
+  ui.schedule('00:02', '2026-12-02T00:02:00+08:00');
+  assert.equal(ui.cards[0].value.textContent, '00:03:00');
+  assert.match(ui.cards[0].planned.textContent, /12月2日.*00:02/);
+  ui.schedule(null);
+  assert.equal(ui.cards[0].value.textContent, '待同步');
 });

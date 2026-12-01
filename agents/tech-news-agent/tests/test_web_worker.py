@@ -52,6 +52,51 @@ class WebWorkerTests(unittest.TestCase):
         self.assertEqual(command, [sys.executable, str(self.root / "agent.py"), "run", "--demo-id", "web-" + JOB["id"], "--send"])
         self.assertNotIn("--send", worker.build_command({**JOB, "mode": "preview"}, self.root))
 
+    def test_poll_confirms_windows_time_and_persists_revision_across_restart(self):
+        old = {"time": "09:00", "nextRunTime": "2099-05-31T09:00:00+08:00"}
+        new = {"time": "00:00", "nextRunTime": "2099-06-01T00:00:00+08:00"}
+        self.api.return_value = {"desiredSchedule": {"revision": 2, "time": "00:00"}}
+        with patch.object(self.worker, "_windows_daily_schedule", side_effect=[old, new]) as task:
+            self.worker.run_once()
+            self.worker.run_once()
+            self.assertEqual(task.call_count, 2)
+        reports = [call.args[1]["scheduleState"] for call in self.api.call_args_list]
+        self.assertEqual(reports, [{"revision": 0, **old}, {"revision": 2, **new}])
+        restored = worker.WebWorker(self.config, self.root)
+        with patch.object(restored, "_windows_daily_schedule", return_value=new) as task:
+            self.assertEqual(restored._read_schedule(), {"revision": 2, **new})
+            restored._apply_schedule({"revision": 1, "time": "15:45"})
+            task.assert_called_once_with()
+        self.assertEqual(json.loads((self.root / "schedule-daily.json").read_text(encoding="utf-8"))["time"], "00:00")
+
+    def test_failed_schedule_is_reported_and_retried_without_blocking_newer_choice(self):
+        desired = {"time": "17:40", "revision": 1}
+        new = {"time": "15:25", "nextRunTime": "2099-05-31T15:25:00+08:00"}
+        with patch.object(self.worker, "_windows_daily_schedule", side_effect=[worker.WorkerError(), new]) as task:
+            self.worker._apply_schedule(desired)
+            self.assertEqual(self.worker._read_schedule(), {"revision": 1, "time": None, "nextRunTime": None, "error": "schedule_apply_failed"})
+            self.worker._apply_schedule(desired)
+            self.assertEqual(task.call_count, 1)
+            self.worker._apply_schedule({"time": "15:25", "revision": 2})
+            self.assertEqual(task.call_count, 2)
+        self.assertEqual(self.worker._read_schedule(), {"revision": 2, **new})
+
+    def test_worker_can_keep_polling_a_previous_website_version(self):
+        self.api.side_effect = [worker.BridgeRejected(400), {"job": None}]
+        self.assertEqual(self.worker.run_once(), "idle")
+        self.assertEqual(self.api.call_args.args, ("poll", {"workerId": self.worker.config["workerId"]}))
+        self.api.reset_mock()
+        self.api.side_effect = worker.BridgeRejected(409)
+        with self.assertRaises(worker.BridgeRejected):
+            self.worker.run_once()
+        self.assertEqual(self.api.call_count, 1)
+
+    def test_invalid_schedule_cannot_become_a_shell_argument(self):
+        with patch.object(self.worker, "_windows_daily_schedule") as task:
+            for rev, hour in [(True, "12:30"), (0, "12:30"), (1, "9:15"), (1, "24:00"), (1, "12:30&dir")]:
+                self.worker._apply_schedule({"revision": rev, "time": hour})
+            task.assert_not_called()
+
     def test_windowless_worker_uses_console_python_for_hidden_agent_child(self):
         pythonw = self.root / "PythonW.exe"
         python = self.root / "python.exe"
